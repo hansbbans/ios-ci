@@ -1,0 +1,187 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import { evaluateCiEvidence } from "../scripts/testflight-ci-gate.mjs";
+
+const REPOSITORY = "owner/example-app";
+const SHA = "a".repeat(40);
+const RUN = {
+	id: 500, run_attempt: 1, workflow_id: 9, path: ".github/workflows/ci.yml", head_sha: SHA, head_branch: "main",
+	event: "push", status: "completed", conclusion: "success",
+	repository: { full_name: REPOSITORY }, head_repository: { full_name: REPOSITORY },
+};
+
+function job(name, steps, conclusion = "success") {
+	return {
+		name, status: "completed", conclusion, head_sha: SHA, run_id: RUN.id, run_attempt: RUN.run_attempt,
+		steps: steps.map((step) => ({ name: step, status: "completed", conclusion: "success" })),
+	};
+}
+
+function mainRunJobs(prefix = "CI / ") {
+	return [
+		job(prefix + "Classify validation scope", ["Classify complete change range", "Choose the Mac validation lane"]),
+		job(prefix + "Xcode Cloud result", [], "skipped"),
+		job(prefix + "Swift package tests", ["Test Swift package"]),
+		job(prefix + "iOS unit and smoke UI tests", ["Run unit and smoke UI tests"]),
+		job(prefix + "CI required validation", ["Require successful selected validation"]),
+	];
+}
+
+function evaluate(jobs, env = {}, { run = RUN, current = run, newer = [], ...options } = {}) {
+	const get = async (path) => {
+		if (path.endsWith("/workflows/" + run.path.split("/").at(-1))) return { id: run.workflow_id, path: run.path };
+		if (path.includes("/workflows/9/runs?")) return { workflow_runs: [run, ...newer] };
+		if (path.includes("/runs/500/attempts/1/jobs?")) return { jobs };
+		if (path.endsWith("/runs/500")) return current;
+		throw new Error("Unexpected read: " + path);
+	};
+	return evaluateCiEvidence({ repository: REPOSITORY, sha: SHA, allowSmokeCiReuse: true, get, env, ...options });
+}
+
+test("a main run that skipped only the prefixed Xcode Cloud job is release evidence", async () => {
+	const result = await evaluate(mainRunJobs());
+	assert.equal(result.reuseCi, true, result.reason);
+	assert.equal(result.runId, RUN.id);
+	assert.equal(result.runAttempt, RUN.run_attempt);
+});
+
+test("the default job names and proof steps are present in the reusable workflow", () => {
+	const source = readFileSync(new URL("../.github/workflows/ios-ci.yml", import.meta.url), "utf8");
+	const names = source.split("\n").map((line) => line.trim());
+	for (const entry of mainRunJobs("")) {
+		assert.ok(names.includes("name: " + entry.name), entry.name);
+		for (const step of entry.steps) assert.ok(names.includes("- name: " + step.name), step.name);
+	}
+});
+
+test("an empty caller prefix matches a non-reusable workflow", async () => {
+	assert.equal((await evaluate(mainRunJobs(""), { CI_CALLER_JOB_PREFIX: "" })).reuseCi, true);
+	assert.equal((await evaluate(mainRunJobs(""))).reuseCi, false);
+	const jobs = mainRunJobs();
+	jobs[1].name = "Xcode Cloud result";
+	assert.equal((await evaluate(jobs)).reuseCi, false);
+});
+
+test("any other skipped job invalidates CI evidence by default", async () => {
+	for (const index of [0, 2, 3, 4]) {
+		const jobs = mainRunJobs();
+		jobs[index].conclusion = "skipped";
+		assert.equal((await evaluate(jobs)).reuseCi, false, jobs[index].name);
+	}
+	assert.equal((await evaluate([...mainRunJobs(), job("Other", [], "skipped")])).reuseCi, false);
+});
+
+test("a caller without a package can skip or omit the package job, but cannot fail it", async () => {
+	const env = { CI_HAS_PACKAGE_JOB: "false" };
+	const jobs = mainRunJobs();
+	jobs[2] = job("CI / Swift package tests", [], "skipped");
+	assert.equal((await evaluate(jobs, env)).reuseCi, true);
+	assert.equal((await evaluate(jobs, { CI_HAS_PACKAGE_JOB: "no" })).reuseCi, false);
+	jobs[2].conclusion = "failure";
+	assert.equal((await evaluate(jobs, env)).reuseCi, false);
+	jobs.splice(2, 1);
+	assert.equal((await evaluate(jobs, env)).reuseCi, true);
+	assert.equal((await evaluate(jobs)).reuseCi, false);
+});
+
+test("custom workflow file, caller prefix, job and step names must match exactly", async () => {
+	const env = {
+		CI_WORKFLOW_FILE: "validate.yaml", CI_CALLER_JOB_PREFIX: "Checks / ",
+		CI_SCOPE_JOB_NAME: "Scope", CI_CLOUD_JOB_NAME: "Cloud", CI_PACKAGE_JOB_NAME: "Package",
+		CI_NATIVE_JOB_NAME: "Native", CI_REQUIRED_JOB_NAME: "Gate", CI_PACKAGE_STEP_NAME: "Run package",
+	};
+	const run = { ...RUN, path: ".github/workflows/validate.yaml" };
+	const jobs = mainRunJobs();
+	["Scope", "Cloud", "Package", "Native", "Gate"].forEach((name, i) => { jobs[i].name = "Checks / " + name; });
+	jobs[2].steps[0].name = "Run package";
+	assert.equal((await evaluate(jobs, env, { run })).reuseCi, true);
+	for (const key of Object.keys(env)) {
+		assert.equal((await evaluate(jobs, { ...env, [key]: "other" }, { run })).reuseCi, false, key);
+	}
+	jobs[2].conclusion = "skipped";
+	assert.equal((await evaluate(jobs, { ...env, CI_HAS_PACKAGE_JOB: "false" }, { run })).reuseCi, true);
+});
+
+test("the Xcode Cloud wait may only be skipped or successful", async () => {
+	for (const conclusion of ["failure", "cancelled", "timed_out", "success"]) {
+		const jobs = mainRunJobs();
+		jobs[1].conclusion = conclusion;
+		assert.equal((await evaluate(jobs)).reuseCi, conclusion === "success", conclusion);
+	}
+});
+
+test("custom names cannot hide a required package job or merge two roles", async () => {
+	const jobs = mainRunJobs("");
+	const env = { CI_CALLER_JOB_PREFIX: "", CI_PACKAGE_JOB_NAME: "__proto__" };
+	jobs.splice(2, 1);
+	assert.equal((await evaluate(jobs, env)).reuseCi, false);
+	jobs.push(job("__proto__", ["Test Swift package"]));
+	assert.equal((await evaluate(jobs, env)).reuseCi, true);
+	assert.equal((await evaluate(jobs, { ...env, CI_NATIVE_JOB_NAME: "__proto__" })).reuseCi, false);
+});
+
+test("a cloud pass with skipped Mac jobs does not prove a main run", async () => {
+	const jobs = mainRunJobs();
+	jobs[1].conclusion = "success";
+	jobs[2].conclusion = jobs[3].conclusion = "skipped";
+	assert.equal((await evaluate(jobs)).reuseCi, false);
+	assert.equal((await evaluate(jobs, { CI_HAS_PACKAGE_JOB: "false" })).reuseCi, false);
+});
+
+test("missing, duplicate and stale jobs or proof steps require full tests", async () => {
+	for (const index of [0, 2, 3, 4]) {
+		for (const change of [
+			(jobs) => jobs.splice(index, 1),
+			(jobs) => jobs.push(jobs[index]),
+			(jobs) => { jobs[index].head_sha = "b".repeat(40); },
+			(jobs) => { jobs[index].run_attempt = 2; },
+			(jobs) => { jobs[index].steps = []; },
+			(jobs) => jobs[index].steps.push(jobs[index].steps[0]),
+			(jobs) => { jobs[index].steps[0].conclusion = "skipped"; },
+		]) {
+			const jobs = mainRunJobs();
+			change(jobs);
+			assert.equal((await evaluate(jobs)).reuseCi, false);
+		}
+	}
+});
+
+test("smoke evidence cannot replace full tests for an external release", async () => {
+	const jobs = mainRunJobs();
+	assert.equal((await evaluate(jobs, {}, { allowSmokeCiReuse: false })).reuseCi, false);
+	jobs[3].steps[0].name = "Run unit and full UI tests";
+	assert.equal((await evaluate(jobs, {}, { allowSmokeCiReuse: false })).reuseCi, true);
+	assert.equal((await evaluate(jobs, {}, { forceFullTests: true })).reuseCi, false);
+});
+
+test("wrong source, changed attempt and newer unsuccessful run invalidate evidence", async () => {
+	for (const options of [
+		{ run: { ...RUN, event: "pull_request" } },
+		{ run: { ...RUN, head_repository: { full_name: "fork/example-app" } } },
+		{ run: { ...RUN, head_branch: "other" } },
+		{ run: { ...RUN, head_sha: "c".repeat(40) } },
+		{ current: { ...RUN, run_attempt: 2 } },
+		{ newer: [{ ...RUN, id: 501, conclusion: "failure" }] },
+		{ excludeRunId: RUN.id },
+	]) {
+		assert.equal((await evaluate(mainRunJobs(), {}, options)).reuseCi, false);
+	}
+});
+
+test("the CLI supplies all four action outputs even when forced to run full tests", (t) => {
+	const directory = mkdtempSync(join(tmpdir(), "ci-gate-"));
+	t.after(() => rmSync(directory, { recursive: true, force: true }));
+	const output = join(directory, "output");
+	const summary = join(directory, "summary");
+	const script = fileURLToPath(new URL("../scripts/testflight-ci-gate.mjs", import.meta.url));
+	execFileSync(process.execPath, [script], {
+		env: { GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, FORCE_FULL_TESTS: "true" },
+	});
+	assert.equal(readFileSync(output, "utf8"), "reuse_ci=false\nci_run_id=\nci_run_attempt=\nreason=Full release tests explicitly requested.\n");
+	assert.match(readFileSync(summary, "utf8"), /full release tests/);
+});

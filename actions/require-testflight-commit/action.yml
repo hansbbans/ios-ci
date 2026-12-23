@@ -1,0 +1,7 @@
+name: Check the dispatched release commit
+description: Require HEAD to match the dispatch and optional EXPECTED_RELEASE_SHA.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash "${{ github.action_path }}/../../scripts/require-testflight-commit.sh"

@@ -1,0 +1,21 @@
+name: Check TestFlight CI evidence
+description: Read the caller's CI configuration and check the exact main commit for reusable test results.
+outputs:
+  reuse_ci:
+    description: Whether the release may reuse CI
+    value: ${{ steps.run.outputs.reuse_ci }}
+  ci_run_id:
+    description: ID of the verified CI run, if any
+    value: ${{ steps.run.outputs.ci_run_id }}
+  ci_run_attempt:
+    description: Attempt of the verified CI run, if any
+    value: ${{ steps.run.outputs.ci_run_attempt }}
+  reason:
+    description: Explanation of the reuse decision
+    value: ${{ steps.run.outputs.reason }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      run: node "${{ github.action_path }}/../../scripts/testflight-ci-gate.mjs"

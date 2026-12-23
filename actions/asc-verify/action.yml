@@ -1,0 +1,18 @@
+name: Verify TestFlight availability
+description: Verify processing, group access and tester count for the uploaded build.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        set -euo pipefail
+        if ! summary="$(node "${{ github.action_path }}/../../scripts/app-store-connect-verify.mjs" 2>&1)"; then
+          {
+            printf '### %s App Store Connect verification\n\n' "${APP_NAME:-App}"
+            printf '%s\n' '- Status: failed' "$summary"
+          } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "$summary" >&2
+          exit 1
+        fi
+        printf '%s\n' "$summary" | sed '/^TESTFLIGHT_RECEIPT_JSON:/d' >> "$GITHUB_STEP_SUMMARY"
+        printf '%s\n' "$summary"

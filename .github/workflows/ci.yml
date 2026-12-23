@@ -1,0 +1,39 @@
+name: Shared workflow checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Lint workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/actionlint.tar.gz"
+          curl -fsSL --retry 3 https://github.com/rhysd/actionlint/releases/download/v1.7.11/actionlint_1.7.11_linux_amd64.tar.gz -o "$archive"
+          echo "900919a84f2229bac68ca9cd4103ea297abc35e9689ebb842c6e34a3d1b01b0a  $archive" | sha256sum --check
+          tar -xzf "$archive" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint"
+      - name: Check lane selection and validation
+        run: python3 tests/test_ci_lane.py
+      - name: Check simulator ownership
+        run: python3 tests/test_ios_simulator_session.py
+      - name: Check runner lock contention and recovery
+        run: bash tests/test-ios-runner-lock.sh
+      - name: Check orphan cleanup
+        run: bash tests/test-kill-orphaned-xcodebuild.sh
+      - name: Check release test evidence
+        run: node --test tests/testflight-ci-gate.test.mjs
+      - name: Check public repository contents
+        run: python3 tests/test_public_hygiene.py

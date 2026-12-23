@@ -1,0 +1,49 @@
+name: Manage a dedicated iOS simulator
+description: Start a fresh simulator session or finish the current job's reservation.
+inputs:
+  action:
+    description: start or finish
+    required: true
+  simulator_name:
+    description: Exact name of a simulator reserved for CI
+    required: true
+  simulator_slug:
+    description: Lowercase identifier used for ownership and lock paths
+    required: true
+  device_type:
+    description: Preferred device type when creating a simulator
+    default: iPhone 17
+  boot_timeout:
+    description: Seconds to wait for boot readiness
+    default: "300"
+  ownership_file:
+    description: Ownership file from start, required for finish
+    default: ""
+outputs:
+  ownership_file:
+    description: File identifying this job's simulator reservation
+    value: ${{ steps.run.outputs.ownership_file }}
+  destination:
+    description: Simulator destination for xcodebuild
+    value: ${{ steps.run.outputs.destination }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        ACTION: ${{ inputs.action }}
+        IOS_SIMULATOR_NAME: ${{ inputs.simulator_name }}
+        IOS_SIMULATOR_SLUG: ${{ inputs.simulator_slug }}
+        IOS_SIMULATOR_DEVICE_TYPE: ${{ inputs.device_type }}
+        IOS_SIMULATOR_BOOT_TIMEOUT_SECONDS: ${{ inputs.boot_timeout }}
+        OWNERSHIP_FILE: ${{ inputs.ownership_file }}
+      run: |
+        set -euo pipefail
+        args=("$ACTION")
+        case "$ACTION" in
+          start) ;;
+          finish) args+=("${OWNERSHIP_FILE:?Missing ownership_file for finish}") ;;
+          *) echo "Expected start or finish" >&2; exit 64 ;;
+        esac
+        python3 "${{ github.action_path }}/../../scripts/ios-simulator-session.py" "${args[@]}"

@@ -1,0 +1,53 @@
+name: Select or verify iOS validation
+description: Choose the Mac or cloud lane, wait for a cloud result, or enforce the final gate.
+inputs:
+  command:
+    description: lane, wait or gate
+    required: true
+  when:
+    description: Scope output that selects validation
+    default: code
+  jobs:
+    description: Comma-separated jobs required in both lanes
+    default: ""
+  mac_jobs:
+    description: Comma-separated jobs replaced by a passing cloud check
+    default: ""
+outputs:
+  lane:
+    description: Selected lane
+    value: ${{ steps.run.outputs.lane }}
+  verdict:
+    description: Cloud pass or fallback
+    value: ${{ steps.run.outputs.verdict }}
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        COMMAND: ${{ inputs.command }}
+        WHEN: ${{ inputs.when }}
+        JOBS: ${{ inputs.jobs }}
+        MAC_JOBS: ${{ inputs.mac_jobs }}
+      run: |
+        set -euo pipefail
+        args=("$COMMAND")
+        append_jobs() {
+          local job
+          while IFS= read -r job; do
+            job="${job#"${job%%[![:space:]]*}"}"
+            job="${job%"${job##*[![:space:]]}"}"
+            if [[ -n "$job" ]]; then args+=("$1" "$job"); fi
+          done < <(printf '%s\n' "$2" | tr ',' '\n')
+        }
+        case "$COMMAND" in
+          lane|wait) ;;
+          gate)
+            args+=(--when "$WHEN")
+            append_jobs --job "$JOBS"
+            append_jobs --mac-job "$MAC_JOBS"
+            ;;
+          *) echo "Expected lane, wait or gate" >&2; exit 64 ;;
+        esac
+        python3 "${{ github.action_path }}/../../scripts/ci_lane.py" "${args[@]}"

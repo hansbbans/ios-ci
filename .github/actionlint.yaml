@@ -1,0 +1,13 @@
+# runner_label is a caller expression. Literal app-specific labels can use this suffix.
+self-hosted-runner:
+  labels:
+    - "*-ci"
+config-variables:
+  - CI_UTILITY_RUNNER
+  - IOS_CI_WAIT_RUNNER
+  - IOS_CI_LANE
+  - XCODE_CLOUD_CHECKS
+  - XCODE_CLOUD_APP_SLUG
+  - XCODE_CLOUD_START_TIMEOUT_SECONDS
+  - XCODE_CLOUD_WAIT_MINUTES
+  - XCODE_CLOUD_MIN_FAILURE_SECONDS

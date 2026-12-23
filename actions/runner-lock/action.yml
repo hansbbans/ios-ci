@@ -1,0 +1,31 @@
+name: Manage the shared iOS runner lock
+description: Serialize simulator use and signing across runners on the same Mac.
+inputs:
+  action:
+    description: acquire or release
+    required: true
+  wait_seconds:
+    description: Maximum seconds to wait for a lock
+    default: ""
+  stale_seconds:
+    description: Age in seconds after which a lock is stale
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        ACTION: ${{ inputs.action }}
+        WAIT_SECONDS: ${{ inputs.wait_seconds }}
+        STALE_SECONDS: ${{ inputs.stale_seconds }}
+      run: |
+        set -euo pipefail
+        if [[ -n "$WAIT_SECONDS" ]]; then
+          [[ "$WAIT_SECONDS" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Invalid wait_seconds" >&2; exit 64; }
+          export IOS_RUNNER_LOCK_WAIT_SECONDS="$WAIT_SECONDS"
+        fi
+        if [[ -n "$STALE_SECONDS" ]]; then
+          [[ "$STALE_SECONDS" =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Invalid stale_seconds" >&2; exit 64; }
+          export IOS_RUNNER_LOCK_STALE_SECONDS="$STALE_SECONDS"
+        fi
+        bash "${{ github.action_path }}/../../scripts/ios-runner-lock.sh" "$ACTION"

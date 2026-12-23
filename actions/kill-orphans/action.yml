@@ -1,0 +1,21 @@
+name: Clean up orphaned builds
+description: Stop leftover builds and their descendants only in this runner's work directory.
+inputs:
+  include_current_run:
+    description: Set to 1 during cleanup to include the current job
+    default: "0"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        INCLUDE_CURRENT_RUN: ${{ inputs.include_current_run }}
+      run: |
+        set -euo pipefail
+        # The script treats any nonempty value as permission to include this run.
+        case "$INCLUDE_CURRENT_RUN" in
+          0) export ORPHAN_INCLUDE_CURRENT_RUN="" ;;
+          1) export ORPHAN_INCLUDE_CURRENT_RUN=1 ;;
+          *) echo "Expected include_current_run to be 0 or 1" >&2; exit 64 ;;
+        esac
+        bash "${{ github.action_path }}/../../scripts/kill-orphaned-xcodebuild.sh"

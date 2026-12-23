@@ -1,0 +1,347 @@
+name: iOS CI
+
+on:
+  workflow_call:
+    inputs:
+      runner_label:
+        type: string
+        required: true
+      scheme:
+        type: string
+        required: true
+      project_path:
+        description: Path relative to ios_workdir, defaulting to the scheme's .xcodeproj
+        type: string
+        default: ""
+      ios_workdir:
+        type: string
+        default: "."
+      xcodegen_mode:
+        description: generate, verify or none
+        type: string
+        default: generate
+      xcodegen_verify_paths:
+        description: Shell-quoted paths relative to ios_workdir, defaulting to the whole directory
+        type: string
+        default: ""
+      package_path:
+        description: Swift package path relative to the repository root, empty to skip
+        type: string
+        default: ""
+      package_force_resolved:
+        type: boolean
+        default: false
+      simulator_name:
+        type: string
+        required: true
+      simulator_slug:
+        type: string
+        required: true
+      device_type:
+        type: string
+        default: iPhone 17
+      test_plan:
+        type: string
+        default: ""
+      bundle_id:
+        type: string
+        default: ""
+      xcodebuild_extra_args:
+        description: Extra shell-quoted arguments, parsed without expansion
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: ios-ci-${{ github.workflow }}-${{ inputs.simulator_slug }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  scope:
+    name: Classify validation scope
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_UTILITY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+      lane: ${{ steps.lane.outputs.lane }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify complete change range
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          IOS_WORKDIR: ${{ inputs.ios_workdir }}
+        run: |
+          set -euo pipefail
+          code=true
+          files="$(mktemp)"
+          trap 'rm -f "$files"' EXIT
+          workdir="$(python3 -c 'import os; print(os.path.normpath(os.environ["IOS_WORKDIR"]))')"
+          range="$BASE..$HEAD"
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then range="$BASE...$HEAD"; fi
+          # Keep both sides of renames. Empty and unreadable ranges require validation.
+          if [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$HEAD" =~ ^[0-9a-f]{40}$ && ! "$BASE" =~ ^0+$ ]] &&
+            git diff --name-only --no-renames -z "$range" -- > "$files" 2>/dev/null && [[ -s "$files" ]]; then
+            code=false
+            while IFS= read -r -d '' file; do
+              if [[ "$workdir" != "." && "$file" == "$workdir"/* ]]; then
+                code=true
+                break
+              fi
+              case "$file" in
+                App/*|Sources/*) code=true; break ;;
+                docs/*|tasks/*|*.md) ;;
+                *) code=true; break ;;
+              esac
+            done < "$files"
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Code changes: $code"
+      - name: Choose the Mac validation lane
+        id: lane
+        uses: hansbbans/ios-ci/actions/ci-lane@v1
+        with:
+          command: lane
+        env:
+          IOS_CI_LANE: ${{ vars.IOS_CI_LANE }}
+          XCODE_CLOUD_CHECKS: ${{ vars.XCODE_CLOUD_CHECKS }}
+          SAME_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+
+  cloud:
+    name: Xcode Cloud result
+    needs: scope
+    if: needs.scope.outputs.code == 'true' && needs.scope.outputs.lane == 'cloud'
+    runs-on: ${{ vars.IOS_CI_WAIT_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
+    timeout-minutes: 70
+    outputs:
+      verdict: ${{ steps.wait.outputs.verdict }}
+    steps:
+      - name: Wait for Xcode Cloud
+        id: wait
+        uses: hansbbans/ios-ci/actions/ci-lane@v1
+        with:
+          command: wait
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PULL_NUMBER: ${{ github.event.pull_request.number }}
+          PULL_UPDATED_AT: ${{ github.event.pull_request.updated_at }}
+          XCODE_CLOUD_CHECKS: ${{ vars.XCODE_CLOUD_CHECKS }}
+          XCODE_CLOUD_APP_SLUG: ${{ vars.XCODE_CLOUD_APP_SLUG }}
+          XCODE_CLOUD_START_TIMEOUT_SECONDS: ${{ vars.XCODE_CLOUD_START_TIMEOUT_SECONDS }}
+          XCODE_CLOUD_WAIT_MINUTES: ${{ vars.XCODE_CLOUD_WAIT_MINUTES }}
+          XCODE_CLOUD_MIN_FAILURE_SECONDS: ${{ vars.XCODE_CLOUD_MIN_FAILURE_SECONDS }}
+
+  core:
+    name: Swift package tests
+    needs: [scope, cloud]
+    if: >-
+      !cancelled()
+      && inputs.package_path != ''
+      && needs.scope.result == 'success'
+      && needs.scope.outputs.code == 'true'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (needs.scope.outputs.lane != 'cloud' || (needs.cloud.result == 'success' && needs.cloud.outputs.verdict == 'fallback'))
+    runs-on: [self-hosted, macOS, ARM64, '${{ inputs.runner_label }}']
+    timeout-minutes: 60
+    env:
+      PACKAGE_PATH: ${{ inputs.package_path }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: swift --version
+      - name: Test Swift package
+        env:
+          FORCE_RESOLVED: ${{ inputs.package_force_resolved }}
+        run: |
+          set -euo pipefail
+          args=(--package-path "$PACKAGE_PATH")
+          if [[ "$FORCE_RESOLVED" == true || -f "$PACKAGE_PATH/Package.resolved" ]]; then
+            args+=(--force-resolved-versions)
+          fi
+          swift test "${args[@]}"
+      - name: Restore tracked package pins if changed
+        if: always()
+        run: |
+          set -euo pipefail
+          pins="$PACKAGE_PATH/Package.resolved"
+          if git ls-files --error-unmatch -- "$pins" >/dev/null 2>&1 && ! git diff --quiet -- "$pins"; then
+            git restore -- "$pins"
+          fi
+
+  ios:
+    name: iOS unit and smoke UI tests
+    needs: [scope, cloud]
+    if: >-
+      !cancelled()
+      && needs.scope.result == 'success'
+      && needs.scope.outputs.code == 'true'
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+      && (needs.scope.outputs.lane != 'cloud' || (needs.cloud.result == 'success' && needs.cloud.outputs.verdict == 'fallback'))
+    runs-on: [self-hosted, macOS, ARM64, '${{ inputs.runner_label }}']
+    timeout-minutes: 120
+    env:
+      SCHEME: ${{ inputs.scheme }}
+      SIMULATOR_SLUG: ${{ inputs.simulator_slug }}
+      XCODEGEN_MODE: ${{ inputs.xcodegen_mode }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify native build tools
+        run: |
+          set -euo pipefail
+          command -v xcodebuild
+          xcodebuild -version
+          case "$XCODEGEN_MODE" in
+            generate|verify) command -v xcodegen ;;
+            none) ;;
+            *) echo "Expected xcodegen_mode to be generate, verify or none" >&2; exit 1 ;;
+          esac
+      - name: Generate or verify Xcode project
+        if: inputs.xcodegen_mode != 'none'
+        working-directory: ${{ inputs.ios_workdir }}
+        env:
+          VERIFY_PATHS: ${{ inputs.xcodegen_verify_paths }}
+        run: |
+          set -euo pipefail
+          xcodegen generate
+          if [[ "$XCODEGEN_MODE" == verify ]]; then
+            python3 - <<'PY'
+          import os, shlex, subprocess
+          paths = shlex.split(os.environ["VERIFY_PATHS"]) or ["."]
+          subprocess.run(["git", "diff", "--exit-code", "--", *paths], check=True)
+          PY
+          fi
+      - name: Kill xcodebuild orphans from earlier runs
+        uses: hansbbans/ios-ci/actions/kill-orphans@v1
+      - name: Acquire the shared iOS runner lock
+        timeout-minutes: 65
+        uses: hansbbans/ios-ci/actions/runner-lock@v1
+        with:
+          action: acquire
+      - name: Start the dedicated simulator
+        id: simulator
+        uses: hansbbans/ios-ci/actions/simulator-session@v1
+        with:
+          action: start
+          simulator_name: ${{ inputs.simulator_name }}
+          simulator_slug: ${{ inputs.simulator_slug }}
+          device_type: ${{ inputs.device_type }}
+      - name: Run unit and smoke UI tests
+        timeout-minutes: 45
+        working-directory: ${{ inputs.ios_workdir }}
+        env:
+          PROJECT_PATH: ${{ inputs.project_path }}
+          PACKAGE_PATH: ${{ inputs.package_path }}
+          TEST_PLAN: ${{ inputs.test_plan }}
+          EXTRA_ARGS: ${{ inputs.xcodebuild_extra_args }}
+          DESTINATION: ${{ steps.simulator.outputs.destination }}
+          DERIVED_DATA_PATH: ${{ runner.temp }}/ios-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          TEST_RESULT_BUNDLE: ${{ runner.temp }}/Tests-${{ github.run_id }}-${{ github.run_attempt }}.xcresult
+        run: |
+          set -euo pipefail
+          PROJECT_PATH="${PROJECT_PATH:-$SCHEME.xcodeproj}"
+          args=(
+            -jobs 2 -project "$PROJECT_PATH" -scheme "$SCHEME" -destination "$DESTINATION"
+            -parallel-testing-enabled NO -derivedDataPath "$DERIVED_DATA_PATH"
+            -resultBundlePath "$TEST_RESULT_BUNDLE"
+            -test-timeouts-enabled YES -default-test-execution-time-allowance 300
+            -maximum-test-execution-time-allowance 900 -skipMacroValidation
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
+          )
+          if [[ -f "$PROJECT_PATH/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" ||
+                ( -n "$PACKAGE_PATH" && -f "$GITHUB_WORKSPACE/$PACKAGE_PATH/Package.resolved" ) ]]; then
+            args+=(-onlyUsePackageVersionsFromResolvedFile)
+          fi
+          if [[ -n "$TEST_PLAN" ]]; then args+=(-testPlan "$TEST_PLAN"); fi
+          if [[ -n "$EXTRA_ARGS" ]]; then
+            file="$(mktemp)"
+            trap 'rm -f "$file"' EXIT
+            python3 - > "$file" <<'PY'
+          import os, shlex, sys
+          for arg in shlex.split(os.environ["EXTRA_ARGS"]):
+              sys.stdout.buffer.write(os.fsencode(arg) + b"\0")
+          PY
+            while IFS= read -r -d '' arg; do args+=("$arg"); done < "$file"
+          fi
+          xcodebuild test "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/${SIMULATOR_SLUG}-xcode-test.log"
+      - name: Save the simulator log
+        if: failure() && steps.simulator.outputs.destination != ''
+        timeout-minutes: 5
+        env:
+          DESTINATION: ${{ steps.simulator.outputs.destination }}
+          BUNDLE_ID: ${{ inputs.bundle_id }}
+          SIMULATOR_LOG: ${{ runner.temp }}/simulator-${{ github.run_id }}-${{ github.run_attempt }}.log
+        run: |
+          set -euo pipefail
+          predicate="$(python3 - <<'PY'
+          import json, os
+          scheme = os.environ["SCHEME"]
+          processes = [scheme, scheme + "UITests-Runner", "testmanagerd", "runningboardd", "SpringBoard"]
+          predicate = "process IN {" + ", ".join(map(json.dumps, processes)) + "}"
+          if os.environ["BUNDLE_ID"]:
+              predicate += " OR eventMessage CONTAINS[c] " + json.dumps(os.environ["BUNDLE_ID"])
+          print(predicate)
+          PY
+          )"
+          xcrun simctl spawn "${DESTINATION##*id=}" log show --last 20m --info --style compact \
+            --predicate "$predicate" > "$SIMULATOR_LOG" 2>&1 || echo "::warning::Could not read the simulator log"
+          gzip -f "$SIMULATOR_LOG"
+      - name: Upload test result bundle and simulator log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.simulator_slug }}-tests-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/Tests-${{ github.run_id }}-${{ github.run_attempt }}.xcresult
+            ${{ runner.temp }}/simulator-${{ github.run_id }}-${{ github.run_attempt }}.log.gz
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Kill build processes this job left behind
+        if: always()
+        uses: hansbbans/ios-ci/actions/kill-orphans@v1
+        with:
+          include_current_run: "1"
+      - name: Shut down this job's simulator
+        if: always() && steps.simulator.outputs.ownership_file != ''
+        uses: hansbbans/ios-ci/actions/simulator-session@v1
+        with:
+          action: finish
+          simulator_name: ${{ inputs.simulator_name }}
+          simulator_slug: ${{ inputs.simulator_slug }}
+          ownership_file: ${{ steps.simulator.outputs.ownership_file }}
+      - name: Release the shared iOS runner lock
+        if: always()
+        uses: hansbbans/ios-ci/actions/runner-lock@v1
+        with:
+          action: release
+
+  required:
+    name: CI required validation
+    if: always()
+    needs: [scope, cloud, core, ios]
+    runs-on: ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository) && vars.CI_UTILITY_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - name: Require successful selected validation
+        uses: hansbbans/ios-ci/actions/ci-lane@v1
+        with:
+          command: gate
+          when: code
+          mac_jobs: ${{ inputs.package_path != '' && 'core,ios' || 'ios' }}
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
