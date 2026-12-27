@@ -154,11 +154,8 @@ queue_status() {
     return 0
   fi
   if [[ ! -f "$ticket_file" ]]; then
-    enqueue_ticket "${1:-$parent_pid}"
-    if [[ -z "$ticket_file" || ! -f "$ticket_file" ]]; then
-      printf '1\t%s\n' "$owner"
-      return 0
-    fi
+    printf '0\t\n'
+    return 1
   fi
   local pos=0 head_owner="" entry t_owner t_parent t_job t_age has_live_pid
   while IFS= read -r entry; do
@@ -250,6 +247,9 @@ acquire() {
       if ! process_alive "$parent_pid"; then
         echo "The step that started this wait is gone; not taking the iOS runner lock" >&2
         exit 1
+      fi
+      if [[ -n "$ticket_file" && ! -f "$ticket_file" ]]; then
+        enqueue_ticket "$my_job_pid"
       fi
       if q_out="$(queue_status "$my_job_pid")"; then
         if mkdir "$lock_dir" 2>/dev/null; then

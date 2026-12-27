@@ -96,7 +96,7 @@ prune_bloat() {
   local target="$1"
   reject_symlink "$target"
   [[ -d "$target" ]] || return 0
-  for sub in Index.noindex Logs ModuleCache.noindex/Session.modulevalidation; do
+  for sub in Index.noindex Logs ModuleCache.noindex ModuleCache.noindex/Session.modulevalidation; do
     if [[ -L "$target/$sub" ]]; then
       echo "Refusing symlinked cache entry: $target/$sub" >&2
       exit 1
