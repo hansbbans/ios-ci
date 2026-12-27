@@ -1,0 +1,63 @@
+name: Prepare or prune persistent iOS CI DerivedData cache
+description: Manages per-repo, per-Xcode-build DerivedData and SwiftPM caches outside the checkout with disk-budget eviction and clean reruns.
+
+inputs:
+  action:
+    description: prepare or prune
+    required: false
+    default: prepare
+  slug:
+    description: Stable repository or target cache slug
+    required: true
+  xcode_build:
+    description: Optional Xcode build version override (auto-detected when omitted)
+    required: false
+    default: ""
+  clean:
+    description: Force a clean DerivedData directory (always cleaned on run_attempt > 1)
+    required: false
+    default: "false"
+  max_cache_gb:
+    description: Total disk cap across all CI DerivedData caches on this host (GiB)
+    required: false
+    default: "16"
+  min_free_gb:
+    description: Minimum free disk space before evicting oldest inactive CI caches (GiB)
+    required: false
+    default: "15"
+
+outputs:
+  derived_data_path:
+    description: Persistent DerivedData directory path for this repo and Xcode build
+    value: ${{ steps.cache.outputs.derived_data_path }}
+  spm_cache_path:
+    description: Persistent SwiftPM source packages directory path for this repo
+    value: ${{ steps.cache.outputs.spm_cache_path }}
+  xcodebuild_jobs:
+    description: Recommended xcodebuild -jobs concurrency for this host
+    value: ${{ steps.cache.outputs.xcodebuild_jobs }}
+  xcode_build:
+    description: Detected Xcode build identifier
+    value: ${{ steps.cache.outputs.xcode_build }}
+
+runs:
+  using: composite
+  steps:
+    - id: cache
+      shell: bash
+      env:
+        ACTION: ${{ inputs.action }}
+        SLUG: ${{ inputs.slug }}
+        XCODE_BUILD: ${{ inputs.xcode_build }}
+        CLEAN: ${{ inputs.clean }}
+        MAX_CACHE_GB: ${{ inputs.max_cache_gb }}
+        MIN_FREE_GB: ${{ inputs.min_free_gb }}
+      run: |
+        args=(--slug "$SLUG" --max-cache-gb "$MAX_CACHE_GB" --min-free-gb "$MIN_FREE_GB")
+        if [[ -n "$XCODE_BUILD" ]]; then
+          args+=(--xcode-build "$XCODE_BUILD")
+        fi
+        if [[ "$CLEAN" == "true" ]]; then
+          args+=(--clean)
+        fi
+        bash "${{ github.action_path }}/../../scripts/ios-derived-data-cache.sh" "$ACTION" "${args[@]}"
