@@ -23,7 +23,7 @@ dd_path="$(awk -F= '$1=="derived_data_path"{print $2}' "$OUT")"
 spm_path="$(awk -F= '$1=="spm_cache_path"{print $2}' "$OUT")"
 jobs="$(awk -F= '$1=="xcodebuild_jobs"{print $2}' "$OUT")"
 [[ "$dd_path" == "$CACHE_ROOT/derived-data/sample-app-27C47" ]] || fail_test "unexpected dd_path: $dd_path"
-[[ "$spm_path" == "$CACHE_ROOT/spm/sample-app" ]] || fail_test "unexpected spm_path: $spm_path"
+[[ "$spm_path" == "$CACHE_ROOT/spm/sample-app-27C47" ]] || fail_test "unexpected spm_path: $spm_path"
 [[ -d "$dd_path" && -d "$spm_path" ]] || fail_test "cache directories not created"
 [[ "$jobs" =~ ^[0-9]+$ && "$jobs" -ge 2 && "$jobs" -le 6 ]] || fail_test "unexpected jobs: $jobs"
 
@@ -61,9 +61,37 @@ IOS_CI_CACHE_ROOT="$CACHE_ROOT" bash "$SCRIPT" prune --slug sample-app --xcode-b
 [[ -f "$dd_path/Build/artifact" ]] || fail_test "prune removed Build artifacts"
 [[ ! -e "$dd_path/Logs" && ! -e "$dd_path/Index.noindex" ]] || fail_test "prune left Logs or Index"
 
-# 6. Invalid slug is rejected.
+# 6. Invalid slug or xcode-build is rejected.
 if IOS_CI_CACHE_ROOT="$CACHE_ROOT" bash "$SCRIPT" prepare --slug "../escape" 2>/dev/null; then
   fail_test "unsafe slug was accepted"
 fi
+if IOS_CI_CACHE_ROOT="$CACHE_ROOT" bash "$SCRIPT" prepare --slug sample-app --xcode-build "../escape" 2>/dev/null; then
+  fail_test "unsafe xcode-build was accepted"
+fi
+
+# 7. Symlinked cache directory is rejected.
+mkdir -p "$TEST_ROOT/outside"
+ln -s "$TEST_ROOT/outside" "$CACHE_ROOT/derived-data/symlink-app-27C47"
+if IOS_CI_CACHE_ROOT="$CACHE_ROOT" bash "$SCRIPT" prepare --slug symlink-app --xcode-build 27C47 --clean 2>/dev/null; then
+  fail_test "symlinked DerivedData path was accepted"
+fi
+[[ -d "$TEST_ROOT/outside" ]] || fail_test "symlink target was deleted"
+rm -f "$CACHE_ROOT/derived-data/symlink-app-27C47"
+
+# 8. Malformed GITHUB_RUN_ATTEMPT does not abort preparation.
+: > "$OUT"
+IOS_CI_CACHE_ROOT="$CACHE_ROOT" IOS_CI_FREE_KB_OVERRIDE=50000000 GITHUB_RUN_ATTEMPT=invalid GITHUB_OUTPUT="$OUT" \
+  bash "$SCRIPT" prepare --slug sample-app --xcode-build 27C47 >/dev/null
+[[ -d "$dd_path" ]] || fail_test "malformed GITHUB_RUN_ATTEMPT aborted preparation"
+
+# 9. Failed ps skips eviction rather than deleting sibling caches.
+mkdir -p "$CACHE_ROOT/derived-data/keep-on-ps-fail-27C47" "$TEST_ROOT/fakebin"
+touch -t 202501010000 "$CACHE_ROOT/derived-data/keep-on-ps-fail-27C47"
+printf '#!/bin/sh\nexit 1\n' > "$TEST_ROOT/fakebin/ps"
+chmod +x "$TEST_ROOT/fakebin/ps"
+: > "$OUT"
+PATH="$TEST_ROOT/fakebin:$PATH" IOS_CI_CACHE_ROOT="$CACHE_ROOT" IOS_CI_FREE_KB_OVERRIDE=100000 GITHUB_OUTPUT="$OUT" \
+  bash "$SCRIPT" prepare --slug sample-app --xcode-build 27C47 --min-free-gb 1 >/dev/null
+[[ -d "$CACHE_ROOT/derived-data/keep-on-ps-fail-27C47" ]] || fail_test "sibling cache was evicted when ps failed"
 
 echo "ios_derived_data_cache test: PASS"

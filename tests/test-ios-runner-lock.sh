@@ -143,6 +143,16 @@ IOS_RUNNER_LOCK_WAIT_SECONDS=5 run_lock after-dead-waiter acquire
 assert_owner after-dead-waiter
 run_lock after-dead-waiter release
 
+# A short-timeout waiter never deletes an older live waiter's ticket.
+mkdir -p "${LOCK}.queue"
+printf '%s\n%s\n%s\n' 'older-live-waiter' "$$" "$$" > "${LOCK}.queue/000000000000002-000001-00002.ticket"
+touch -t 202001010000 "${LOCK}.queue/000000000000002-000001-00002.ticket"
+if IOS_RUNNER_LOCK_WAIT_SECONDS=0 run_lock short-waiter acquire; then
+  fail_test "short-timeout waiter bypassed or deleted a live older ticket"
+fi
+[[ -f "${LOCK}.queue/000000000000002-000001-00002.ticket" ]] || fail_test "older live ticket was deleted by short-timeout waiter"
+rm -f "${LOCK}.queue/000000000000002-000001-00002.ticket"
+
 # The acquired lock records a live job pid on its second line.
 run_lock seventh acquire
 recorded_pid="$(sed -n '2p' "$LOCK/owner")"

@@ -32,10 +32,22 @@ if [[ ! "$slug" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
   echo "Invalid cache slug: '$slug'" >&2
   exit 64
 fi
+if [[ -n "$xcode_build" && ! "$xcode_build" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+  echo "Invalid xcode-build identifier: '$xcode_build'" >&2
+  exit 64
+fi
 if [[ ! "$max_cache_gb" =~ ^[0-9]+$ || ! "$min_free_gb" =~ ^[0-9]+$ ]]; then
   echo "max-cache-gb and min-free-gb must be non-negative integers" >&2
   exit 64
 fi
+
+reject_symlink() {
+  local p="$1"
+  if [[ -L "$p" ]]; then
+    echo "Refusing symlinked cache path: $p" >&2
+    exit 1
+  fi
+}
 
 detect_xcode_build() {
   if [[ -n "$xcode_build" ]]; then
@@ -45,7 +57,11 @@ detect_xcode_build() {
   local ver
   ver="$(xcodebuild -version 2>/dev/null | awk '/Build version/ {print $3; exit}' || true)"
   ver="$(printf '%s' "$ver" | tr -cd 'A-Za-z0-9_.-')"
-  echo "${ver:-unknown}"
+  if [[ -z "$ver" || ! "$ver" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
+    echo "unknown"
+    return
+  fi
+  echo "$ver"
 }
 
 detect_jobs() {
@@ -78,7 +94,14 @@ free_space_kb() {
 
 prune_bloat() {
   local target="$1"
+  reject_symlink "$target"
   [[ -d "$target" ]] || return 0
+  for sub in Index.noindex Logs ModuleCache.noindex/Session.modulevalidation; do
+    if [[ -L "$target/$sub" ]]; then
+      echo "Refusing symlinked cache entry: $target/$sub" >&2
+      exit 1
+    fi
+  done
   rm -rf "$target/Index.noindex" "$target/Logs" "$target/ModuleCache.noindex/Session.modulevalidation" 2>/dev/null || true
 }
 
@@ -87,10 +110,12 @@ evict_old_caches() {
   local max_kb=$(( max_cache_gb * 1024 * 1024 ))
   local min_free_kb=$(( min_free_gb * 1024 * 1024 ))
   local ps_out now
-  ps_out="$(ps -axo command= 2>/dev/null || true)"
+  if ! ps_out="$(ps -axo command= 2>/dev/null)"; then
+    echo "::warning::Could not list active processes; skipping CI cache eviction"
+    return 0
+  fi
   now="$(date +%s)"
 
-  # Build oldest-first list of sibling directories inside derived-data root.
   local candidates=()
   while IFS=$'\t' read -r _mtime name; do
     [[ -n "$name" ]] || continue
@@ -115,6 +140,7 @@ evict_old_caches() {
       break
     fi
     local candidate="$dd_root/$name"
+    reject_symlink "$candidate"
     # Never evict a cache referenced by a live xcodebuild process.
     if [[ "$ps_out" == *"$candidate"* ]]; then
       echo "Skipping active cache during eviction: $name"
@@ -130,14 +156,24 @@ dd_root="${cache_root}/derived-data"
 spm_root="${cache_root}/spm"
 cache_name="${slug}-${build_id}"
 dd_path="${dd_root}/${cache_name}"
-spm_path="${spm_root}/${slug}"
+spm_path="${spm_root}/${cache_name}"
 jobs="$(detect_jobs)"
+
+for p in "$cache_root" "$dd_root" "$spm_root" "$dd_path" "$spm_path"; do
+  reject_symlink "$p"
+done
+
+run_attempt="${GITHUB_RUN_ATTEMPT:-1}"
+is_rerun="false"
+if [[ "$run_attempt" =~ ^[0-9]+$ ]] && (( run_attempt > 1 )); then
+  is_rerun="true"
+fi
 
 case "$action" in
   prepare)
     mkdir -p "$dd_root" "$spm_root"
-    if [[ "$clean" == "true" || "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ]]; then
-      echo "Cleaning CI DerivedData cache for ${cache_name} (clean=${clean}, attempt=${GITHUB_RUN_ATTEMPT:-1})"
+    if [[ "$clean" == "true" || "$is_rerun" == "true" ]]; then
+      echo "Cleaning CI DerivedData cache for ${cache_name} (clean=${clean}, attempt=${run_attempt})"
       rm -rf "$dd_path"
     fi
     mkdir -p "$dd_path" "$spm_path"

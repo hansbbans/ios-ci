@@ -2,6 +2,7 @@
 self-hosted-runner:
   labels:
     - "*-ci"
+    - "primary-mac"
 config-variables:
   - CI_UTILITY_RUNNER
   - IOS_CI_WAIT_RUNNER

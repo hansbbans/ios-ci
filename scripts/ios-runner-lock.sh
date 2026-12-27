@@ -65,7 +65,7 @@ job_pid() {
     return
   fi
   local pid="$parent_pid" command grandparent
-  grandparent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+  grandparent="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
   for _ in 1 2 3 4 5 6; do
     if [[ ! "$pid" =~ ^[0-9]+$ ]] || (( pid <= 1 )); then break; fi
     command="$(ps -o command= -p "$pid" 2>/dev/null || true)"
@@ -73,7 +73,7 @@ job_pid() {
       echo "$pid"
       return
     fi
-    pid="$(ps -o ppid= -p "$pid" 2>/dev/null || true)"
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]' || true)"
   done
   echo "${grandparent:-$parent_pid}"
 }
@@ -149,12 +149,18 @@ enqueue_ticket() {
 # returns 0 when this waiter is at the head of the queue (or if queueing is
 # unavailable), and returns 1 when another live waiter is ahead of us.
 queue_status() {
-  if [[ -z "$ticket_file" || ! -f "$ticket_file" ]]; then
+  if [[ -z "$ticket_file" ]]; then
     printf '1\t%s\n' "$owner"
     return 0
   fi
-  local pos=0 head_owner="" entry t_owner t_parent t_job t_age
-  local max_ticket_age=$(( wait_seconds + 600 ))
+  if [[ ! -f "$ticket_file" ]]; then
+    enqueue_ticket "${1:-$parent_pid}"
+    if [[ -z "$ticket_file" || ! -f "$ticket_file" ]]; then
+      printf '1\t%s\n' "$owner"
+      return 0
+    fi
+  fi
+  local pos=0 head_owner="" entry t_owner t_parent t_job t_age has_live_pid
   while IFS= read -r entry; do
     [[ -n "$entry" && -f "$entry" ]] || continue
     if [[ "$entry" == "$ticket_file" ]]; then
@@ -171,15 +177,23 @@ queue_status() {
       (( t_age > ownerless_seconds )) && rm -f "$entry" 2>/dev/null || true
       continue
     fi
-    if [[ "$t_parent" =~ ^[0-9]+$ ]] && ! process_alive "$t_parent"; then
-      rm -f "$entry" 2>/dev/null || true
-      continue
+    has_live_pid=0
+    if [[ "$t_parent" =~ ^[0-9]+$ ]]; then
+      if ! process_alive "$t_parent"; then
+        rm -f "$entry" 2>/dev/null || true
+        continue
+      fi
+      has_live_pid=1
     fi
-    if [[ "$t_job" =~ ^[0-9]+$ ]] && ! process_alive "$t_job"; then
-      rm -f "$entry" 2>/dev/null || true
-      continue
+    if [[ "$t_job" =~ ^[0-9]+$ ]]; then
+      if ! process_alive "$t_job"; then
+        rm -f "$entry" 2>/dev/null || true
+        continue
+      fi
+      has_live_pid=1
     fi
-    if (( t_age > max_ticket_age )); then
+    # Never delete a ticket whose waiter PIDs are alive; expire by age only when no PID was recorded.
+    if (( has_live_pid == 0 && t_age > stale_seconds )); then
       rm -f "$entry" 2>/dev/null || true
       continue
     fi
@@ -237,7 +251,7 @@ acquire() {
         echo "The step that started this wait is gone; not taking the iOS runner lock" >&2
         exit 1
       fi
-      if q_out="$(queue_status)"; then
+      if q_out="$(queue_status "$my_job_pid")"; then
         if mkdir "$lock_dir" 2>/dev/null; then
           break
         fi

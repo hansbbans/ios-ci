@@ -601,7 +601,7 @@ jobs:
     name: Verify App Store Connect build
     needs: upload
     if: needs.upload.result == 'success'
-    runs-on: [self-hosted, macOS, ARM64, '${{ inputs.runner_label }}']
+    runs-on: [self-hosted, macOS, ARM64, '${{ inputs.runner_label }}', primary-mac]
     timeout-minutes: 30
     environment: ${{ inputs.environment_name }}
     steps:
