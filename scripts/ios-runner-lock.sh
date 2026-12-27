@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
-# Serialize iOS builds across every GitHub Actions runner on this Mac.
+# Serialize iOS builds in FIFO order across every GitHub Actions runner on this Mac.
 #
-#   scripts/ios-runner-lock.sh acquire   # wait until the lock is free, then take it
+#   scripts/ios-runner-lock.sh acquire   # queue in FIFO order, then take the lock
 #   scripts/ios-runner-lock.sh release   # drop the lock if this job holds it
 #
 # The lock is a directory (mkdir is atomic) shared by all runners on the
-# machine. Its owner file records the job's Runner.Worker PID; a lock whose
-# holder process is gone is abandoned and replaced at once. Age-based rules
-# are the backstop when no PID is available.
+# machine. Its owner file records the job's owner string and Runner.Worker PID;
+# a lock whose holder process is gone is abandoned and replaced at once. A lock
+# with a live holder PID is never evicted by age. Age-based expiry applies only
+# when no PID was recorded.
 set -euo pipefail
 
 action="${1:-}"
 lock_dir="${IOS_RUNNER_LOCK_DIR:-/tmp/ios-ci-runner.lock}"
+queue_dir="${IOS_RUNNER_LOCK_QUEUE_DIR:-${lock_dir}.queue}"
 # Outside Actions the owner is the user name, so acquire and release from
-# separate shells still agree.
-owner="${IOS_RUNNER_LOCK_OWNER:-${GITHUB_REPOSITORY:-local}#${GITHUB_RUN_ID:-$(id -un)}-${GITHUB_RUN_ATTEMPT:-1}}"
+# separate shells still agree. Inside Actions, include the job name when set.
+default_owner="${GITHUB_REPOSITORY:-local}#${GITHUB_RUN_ID:-$(id -un)}-${GITHUB_RUN_ATTEMPT:-1}"
+if [[ -n "${GITHUB_JOB:-}" ]]; then
+  default_owner="${default_owner}:${GITHUB_JOB}"
+fi
+owner="${IOS_RUNNER_LOCK_OWNER:-$default_owner}"
 wait_seconds="${IOS_RUNNER_LOCK_WAIT_SECONDS:-3600}"
 stale_seconds="${IOS_RUNNER_LOCK_STALE_SECONDS:-10800}"
-# A lock directory without an owner file is either mid-acquire (a few
-# milliseconds) or left over from a killed acquire; treat it as abandoned once
-# it is this old.
+# A lock directory or ticket without an owner file is either mid-write or left
+# over from a killed process; treat it as abandoned once it is this old.
 ownerless_seconds="${IOS_RUNNER_LOCK_OWNERLESS_SECONDS:-60}"
-poll_seconds="${IOS_RUNNER_LOCK_POLL_SECONDS:-15}"
+poll_seconds="${IOS_RUNNER_LOCK_POLL_SECONDS:-5}"
 # After taking the lock, wait this long and confirm it is still ours. A waiter
 # that judged the previous lock abandoned a moment before we replaced it could
 # otherwise rename ours away.
@@ -29,6 +34,14 @@ settle_seconds="${IOS_RUNNER_LOCK_SETTLE_SECONDS:-2}"
 # The step's shell. When the runner cancels the step it kills that shell but
 # not this script, so the script must notice and stop on its own.
 parent_pid="${IOS_RUNNER_LOCK_PARENT_PID:-$PPID}"
+
+ticket_file=""
+
+cleanup_ticket() {
+  if [[ -n "$ticket_file" && -f "$ticket_file" ]]; then
+    rm -f "$ticket_file" 2>/dev/null || true
+  fi
+}
 
 process_alive() {
   local pid="$1" status
@@ -60,21 +73,25 @@ job_pid() {
       echo "$pid"
       return
     fi
-    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ' || true)"
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null || true)"
   done
   echo "${grandparent:-$parent_pid}"
 }
 
-lock_age() {
+file_age() {
   # `date -r FILE` reports the modification time on both macOS and GNU
-  # coreutils (the tooling tests run on Linux). An unreadable lock counts as new.
+  # coreutils (the tooling tests run on Linux). An unreadable path counts as new.
   local modified
-  modified="$(date -r "$lock_dir" +%s 2>/dev/null || true)"
+  modified="$(date -r "$1" +%s 2>/dev/null || true)"
   if [[ ! "$modified" =~ ^[0-9]+$ ]]; then
     echo 0
     return
   fi
   echo $(( $(date +%s) - modified ))
+}
+
+lock_age() {
+  file_age "$lock_dir"
 }
 
 # The inode identifies a lock directory across a rename, so a waiter can tell
@@ -99,11 +116,77 @@ abandoned_reason() {
     (( age > ownerless_seconds )) && echo "no owner was recorded for ${age}s"
     return 0
   fi
-  if [[ "$holder_pid" =~ ^[0-9]+$ ]] && ! process_alive "$holder_pid"; then
-    echo "holder process $holder_pid is gone"
+  if [[ "$holder_pid" =~ ^[0-9]+$ ]]; then
+    if ! process_alive "$holder_pid"; then
+      echo "holder process $holder_pid is gone"
+    fi
+    # A live holder PID is never evicted by age (e.g. long TestFlight releases).
     return 0
   fi
-  (( age > stale_seconds )) && echo "held for ${age}s"
+  (( age > stale_seconds )) && echo "held for ${age}s with no holder pid"
+  return 0
+}
+
+now_ms() {
+  perl -MTime::HiRes=time -e 'printf "%015d\n", int(time()*1000)' 2>/dev/null || printf '%015d\n' "$(( $(date +%s) * 1000 ))"
+}
+
+enqueue_ticket() {
+  local my_job_pid="$1" ts tmp
+  mkdir -p "$queue_dir" 2>/dev/null || return 0
+  ts="$(now_ms)"
+  ticket_file="$(printf '%s/%s-%06d-%05d.ticket' "$queue_dir" "$ts" "$$" "$RANDOM")"
+  tmp="${ticket_file}.tmp.$$"
+  if printf '%s\n%s\n%s\n' "$owner" "$parent_pid" "$my_job_pid" > "$tmp" 2>/dev/null && mv "$tmp" "$ticket_file" 2>/dev/null; then
+    trap cleanup_ticket EXIT
+  else
+    rm -f "$tmp" 2>/dev/null || true
+    ticket_file=""
+  fi
+}
+
+# Check FIFO position among live tickets. Outputs "<pos>\t<head_owner>" and
+# returns 0 when this waiter is at the head of the queue (or if queueing is
+# unavailable), and returns 1 when another live waiter is ahead of us.
+queue_status() {
+  if [[ -z "$ticket_file" || ! -f "$ticket_file" ]]; then
+    printf '1\t%s\n' "$owner"
+    return 0
+  fi
+  local pos=0 head_owner="" entry t_owner t_parent t_job t_age
+  local max_ticket_age=$(( wait_seconds + 600 ))
+  while IFS= read -r entry; do
+    [[ -n "$entry" && -f "$entry" ]] || continue
+    if [[ "$entry" == "$ticket_file" ]]; then
+      pos=$(( pos + 1 ))
+      [[ -n "$head_owner" ]] || head_owner="$owner"
+      printf '%d\t%s\n' "$pos" "$head_owner"
+      (( pos == 1 )) && return 0 || return 1
+    fi
+    t_owner="$(sed -n '1p' "$entry" 2>/dev/null || true)"
+    t_parent="$(sed -n '2p' "$entry" 2>/dev/null || true)"
+    t_job="$(sed -n '3p' "$entry" 2>/dev/null || true)"
+    t_age="$(file_age "$entry")"
+    if [[ -z "$t_owner" ]]; then
+      (( t_age > ownerless_seconds )) && rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
+    if [[ "$t_parent" =~ ^[0-9]+$ ]] && ! process_alive "$t_parent"; then
+      rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
+    if [[ "$t_job" =~ ^[0-9]+$ ]] && ! process_alive "$t_job"; then
+      rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
+    if (( t_age > max_ticket_age )); then
+      rm -f "$entry" 2>/dev/null || true
+      continue
+    fi
+    pos=$(( pos + 1 ))
+    [[ -n "$head_owner" ]] || head_owner="$t_owner"
+  done < <(LC_ALL=C find "$queue_dir" -maxdepth 1 -type f -name '*.ticket' 2>/dev/null | LC_ALL=C sort)
+  printf '1\t%s\n' "$owner"
   return 0
 }
 
@@ -116,8 +199,8 @@ replace_abandoned_lock() {
   local holder="$1" judged_inode="$2" marker="$lock_dir/takeover" stale_dir marker_age
   if ! mkdir "$marker" 2>/dev/null; then
     # A waiter that died between marking and renaming leaves the marker behind.
-    marker_age="$(date -r "$marker" +%s 2>/dev/null || true)"
-    if [[ "$marker_age" =~ ^[0-9]+$ ]] && (( $(date +%s) - marker_age > ownerless_seconds )); then
+    marker_age="$(file_age "$marker")"
+    if (( marker_age > ownerless_seconds )); then
       rmdir "$marker" 2>/dev/null || true
     fi
     return 1
@@ -145,35 +228,50 @@ replace_abandoned_lock() {
 }
 
 acquire() {
-  local waited=0 age holder holder_pid reason judged_inode my_job_pid
+  local waited=0 age holder holder_pid reason judged_inode my_job_pid q_out q_pos q_head
   my_job_pid="$(job_pid)"
+  enqueue_ticket "$my_job_pid"
   while true; do
-    while ! mkdir "$lock_dir" 2>/dev/null; do
+    while true; do
       if ! process_alive "$parent_pid"; then
         echo "The step that started this wait is gone; not taking the iOS runner lock" >&2
         exit 1
       fi
-      holder="$(current_owner)"
-      holder_pid="$(current_holder_pid)"
-      if [[ "$holder" == "$owner" && "$holder_pid" == "$my_job_pid" ]]; then
-        # A racing waiter renamed our fresh lock away and then put it back.
-        echo "Acquired the iOS runner lock as $owner (job pid $my_job_pid; restored after a racing rename)"
-        return
-      fi
-      judged_inode="$(dir_inode "$lock_dir")"
-      age="$(lock_age)"
-      reason="$(abandoned_reason "$holder" "$holder_pid" "$age")"
-      if [[ -n "$reason" ]]; then
-        echo "::warning::Replacing an abandoned iOS runner lock (${holder:-no owner}): $reason"
-        if replace_abandoned_lock "$holder" "$judged_inode"; then
-          continue
+      if q_out="$(queue_status)"; then
+        if mkdir "$lock_dir" 2>/dev/null; then
+          break
         fi
+        holder="$(current_owner)"
+        holder_pid="$(current_holder_pid)"
+        if [[ "$holder" == "$owner" && "$holder_pid" == "$my_job_pid" ]]; then
+          # A racing waiter renamed our fresh lock away and then put it back.
+          cleanup_ticket
+          echo "Acquired the iOS runner lock as $owner (job pid $my_job_pid; restored after a racing rename)"
+          return
+        fi
+        judged_inode="$(dir_inode "$lock_dir")"
+        age="$(lock_age)"
+        reason="$(abandoned_reason "$holder" "$holder_pid" "$age")"
+        if [[ -n "$reason" ]]; then
+          echo "::warning::Replacing an abandoned iOS runner lock (${holder:-no owner}): $reason"
+          if replace_abandoned_lock "$holder" "$judged_inode"; then
+            continue
+          fi
+        fi
+        if (( waited >= wait_seconds )); then
+          echo "Gave up after waiting ${waited}s for the iOS runner lock held by ${holder:-unknown}" >&2
+          exit 1
+        fi
+        echo "Waiting for the iOS runner lock held by ${holder:-unknown} (${age}s old, waited ${waited}s)"
+      else
+        IFS=$'\t' read -r q_pos q_head <<< "$q_out"
+        holder="$(current_owner)"
+        if (( waited >= wait_seconds )); then
+          echo "Gave up after waiting ${waited}s at queue position ${q_pos} behind ${q_head:-unknown}" >&2
+          exit 1
+        fi
+        echo "Queued at position ${q_pos} behind ${q_head:-unknown} (lock held by ${holder:-free}, waited ${waited}s)"
       fi
-      if (( waited >= wait_seconds )); then
-        echo "Gave up after waiting ${waited}s for the iOS runner lock held by ${holder:-unknown}" >&2
-        exit 1
-      fi
-      echo "Waiting for the iOS runner lock held by ${holder:-unknown} (${age}s old, waited ${waited}s)"
       sleep "$poll_seconds"
       waited=$(( waited + poll_seconds ))
     done
@@ -192,6 +290,7 @@ acquire() {
     fi
     echo "::warning::The iOS runner lock was taken over by $(current_owner) right after we acquired it; waiting again"
   done
+  cleanup_ticket
   echo "Acquired the iOS runner lock as $owner (job pid $(sed -n '2p' "$lock_dir/owner"))"
 }
 

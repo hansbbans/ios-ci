@@ -31,6 +31,8 @@ jobs:
         run: python3 tests/test_ios_simulator_session.py
       - name: Check runner lock contention and recovery
         run: bash tests/test-ios-runner-lock.sh
+      - name: Check persistent DerivedData cache lifecycle
+        run: bash tests/test-ios-derived-data-cache.sh
       - name: Check orphan cleanup
         run: bash tests/test-kill-orphaned-xcodebuild.sh
       - name: Check release test evidence

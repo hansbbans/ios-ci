@@ -109,14 +109,39 @@ IOS_RUNNER_LOCK_WAIT_SECONDS=5 run_lock fifth acquire
 assert_owner fifth
 run_lock fifth release
 
-# A lock whose holder process is alive is honored even without an explicit owner match.
+# A lock whose holder process is alive is honored even if its mtime is ancient.
 mkdir "$LOCK"
 printf '%s\n%s\n' 'running-job' "$$" > "$LOCK/owner"
+touch -t 202001010000 "$LOCK"
 if IOS_RUNNER_LOCK_WAIT_SECONDS=2 run_lock sixth acquire; then
-  fail_test "a lock with a live holder process was replaced"
+  fail_test "a lock with a live holder process was evicted by age"
 fi
 assert_owner running-job
 rm -rf "$LOCK"
+
+# Waiting jobs acquire the lock strictly in FIFO queue order.
+run_lock first acquire
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock fifo-second acquire > "$TEST_ROOT/fifo-second.log" 2>&1 &
+w2=$!
+wait_for_log "$TEST_ROOT/fifo-second.log" "Waiting for the iOS runner lock held by first"
+sleep 0.2
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock fifo-third acquire > "$TEST_ROOT/fifo-third.log" 2>&1 &
+w3=$!
+wait_for_log "$TEST_ROOT/fifo-third.log" "Queued at position 2 behind fifo-second"
+run_lock first release
+wait "$w2" || fail_test "fifo-second failed to acquire first"
+assert_owner fifo-second
+run_lock fifo-second release
+wait "$w3" || fail_test "fifo-third failed to acquire after fifo-second"
+assert_owner fifo-third
+run_lock fifo-third release
+
+# A dead queued waiter ahead in line does not block a live waiter behind it.
+mkdir -p "${LOCK}.queue"
+printf '%s\n%s\n%s\n' 'dead-waiter' "$dead_pid" "$dead_pid" > "${LOCK}.queue/000000000000001-000001-00001.ticket"
+IOS_RUNNER_LOCK_WAIT_SECONDS=5 run_lock after-dead-waiter acquire
+assert_owner after-dead-waiter
+run_lock after-dead-waiter release
 
 # The acquired lock records a live job pid on its second line.
 run_lock seventh acquire

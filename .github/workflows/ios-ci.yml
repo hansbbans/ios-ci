@@ -233,6 +233,12 @@ jobs:
         uses: hansbbans/ios-ci/actions/runner-lock@v1
         with:
           action: acquire
+      - name: Prepare persistent DerivedData cache
+        id: cache
+        uses: hansbbans/ios-ci/actions/derived-data-cache@v1
+        with:
+          action: prepare
+          slug: ${{ inputs.simulator_slug }}
       - name: Start the dedicated simulator
         id: simulator
         uses: hansbbans/ios-ci/actions/simulator-session@v1
@@ -250,17 +256,22 @@ jobs:
           TEST_PLAN: ${{ inputs.test_plan }}
           EXTRA_ARGS: ${{ inputs.xcodebuild_extra_args }}
           DESTINATION: ${{ steps.simulator.outputs.destination }}
-          DERIVED_DATA_PATH: ${{ runner.temp }}/ios-ci-${{ github.run_id }}-${{ github.run_attempt }}
+          DERIVED_DATA_PATH: ${{ steps.cache.outputs.derived_data_path }}
+          SPM_CACHE_PATH: ${{ steps.cache.outputs.spm_cache_path }}
+          XCODEBUILD_JOBS: ${{ steps.cache.outputs.xcodebuild_jobs }}
           TEST_RESULT_BUNDLE: ${{ runner.temp }}/Tests-${{ github.run_id }}-${{ github.run_attempt }}.xcresult
         run: |
           set -euo pipefail
           PROJECT_PATH="${PROJECT_PATH:-$SCHEME.xcodeproj}"
+          PROJECT_ABS="$PWD/$PROJECT_PATH"
           args=(
-            -jobs 2 -project "$PROJECT_PATH" -scheme "$SCHEME" -destination "$DESTINATION"
+            -jobs "${XCODEBUILD_JOBS:-4}" -project "$PROJECT_ABS" -scheme "$SCHEME" -destination "$DESTINATION"
             -parallel-testing-enabled NO -derivedDataPath "$DERIVED_DATA_PATH"
+            -clonedSourcePackagesDirPath "$SPM_CACHE_PATH"
             -resultBundlePath "$TEST_RESULT_BUNDLE"
             -test-timeouts-enabled YES -default-test-execution-time-allowance 300
             -maximum-test-execution-time-allowance 900 -skipMacroValidation
+            ONLY_ACTIVE_ARCH=YES COMPILER_INDEX_STORE_ENABLE=NO DEBUG_INFORMATION_FORMAT=dwarf
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO
           )
           if [[ -f "$PROJECT_PATH/project.xcworkspace/xcshareddata/swiftpm/Package.resolved" ||
@@ -324,6 +335,13 @@ jobs:
           simulator_name: ${{ inputs.simulator_name }}
           simulator_slug: ${{ inputs.simulator_slug }}
           ownership_file: ${{ steps.simulator.outputs.ownership_file }}
+      - name: Prune transient DerivedData logs and index
+        if: always() && steps.cache.outputs.derived_data_path != ''
+        uses: hansbbans/ios-ci/actions/derived-data-cache@v1
+        with:
+          action: prune
+          slug: ${{ inputs.simulator_slug }}
+          xcode_build: ${{ steps.cache.outputs.xcode_build }}
       - name: Release the shared iOS runner lock
         if: always()
         uses: hansbbans/ios-ci/actions/runner-lock@v1
