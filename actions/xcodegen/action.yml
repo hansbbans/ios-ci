@@ -1,0 +1,54 @@
+name: Generate or verify an Xcode project
+description: Cache XcodeGen output metadata for incremental builds and always regenerate for verification.
+
+inputs:
+  mode:
+    description: generate or verify
+    required: false
+    default: generate
+  slug:
+    description: Stable cache slug unique to the project
+    required: true
+  working_directory:
+    description: Directory containing the XcodeGen spec
+    required: false
+    default: "."
+  project_path:
+    description: Project path relative to working_directory, defaulting to the scheme's .xcodeproj
+    required: false
+    default: ""
+  scheme:
+    description: Scheme name, required when project_path is omitted
+    required: false
+    default: ""
+  verify_paths:
+    description: Shell-quoted paths to check for drift, defaulting to the working directory
+    required: false
+    default: ""
+  xcode_build:
+    description: Override the automatically detected Xcode build identifier
+    required: false
+    default: ""
+  clean:
+    description: Clear the cache and regenerate without it (automatic on reruns)
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        MODE: ${{ inputs.mode }}
+        SLUG: ${{ inputs.slug }}
+        WORKING_DIRECTORY: ${{ inputs.working_directory }}
+        PROJECT_PATH: ${{ inputs.project_path }}
+        SCHEME: ${{ inputs.scheme }}
+        VERIFY_PATHS: ${{ inputs.verify_paths }}
+        XCODE_BUILD: ${{ inputs.xcode_build }}
+        CLEAN: ${{ inputs.clean }}
+      run: |
+        bash "$GITHUB_ACTION_PATH/../../scripts/ios-xcodegen.sh" \
+          --mode "$MODE" --slug "$SLUG" --working-directory "$WORKING_DIRECTORY" \
+          --project-path "$PROJECT_PATH" --scheme "$SCHEME" --verify-paths "$VERIFY_PATHS" \
+          --xcode-build "$XCODE_BUILD" --clean "$CLEAN"

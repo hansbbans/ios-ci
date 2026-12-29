@@ -33,6 +33,8 @@ jobs:
         run: bash tests/test-ios-runner-lock.sh
       - name: Check persistent DerivedData cache lifecycle
         run: bash tests/test-ios-derived-data-cache.sh
+      - name: Check XcodeGen caching and drift detection
+        run: bash tests/test-ios-xcodegen.sh
       - name: Check orphan cleanup
         run: bash tests/test-kill-orphaned-xcodebuild.sh
       - name: Check release test evidence
