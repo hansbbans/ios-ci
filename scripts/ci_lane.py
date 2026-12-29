@@ -4,6 +4,7 @@
 This file is shared unchanged by every repo that has the two lanes. Commands:
 
   lane   scope job. Writes lane=cloud|local to $GITHUB_OUTPUT.
+  reuse  scope job. Check a default-branch merge against the PR's Mac checks.
   wait   cloud job. Waits for Xcode Cloud's result on the pull request's head
          commit and writes verdict=pass|fallback to $GITHUB_OUTPUT. Exits 1 when
          Xcode Cloud reports a failure, or when the commit is no longer the head
@@ -33,6 +34,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import traceback
@@ -149,7 +151,7 @@ def lane_errors(needs, mac_jobs, required, cloud_job="cloud"):
     return errors
 
 
-def gate_errors(needs, when, jobs, mac_jobs):
+def gate_errors(needs, when, jobs, mac_jobs, allow_pr_reuse=False):
     """The whole gate for a repo with one scope flag: `when` is the scope output
     that says whether code validation was selected."""
     errors = []
@@ -164,11 +166,23 @@ def gate_errors(needs, when, jobs, mac_jobs):
         wanted = "success" if flag == "true" else "skipped"
         if result != wanted:
             errors.append(f"{job}: expected {wanted}, received {result}")
+    if allow_pr_reuse and flag == "true":
+        outputs = scope["outputs"]
+        reuse = outputs.get("pr_reuse")
+        if reuse not in ("true", "false"):
+            return errors + ["Missing/invalid pr_reuse decision"]
+        if reuse == "true":
+            if outputs.get("lane") != LOCAL:
+                errors.append("PR reuse requires the local lane")
+            for job in ["cloud", *mac_jobs]:
+                if (needs.get(job) or {}).get("result") != "skipped":
+                    errors.append(f"{job}: expected skipped for PR reuse")
+            return errors
     return errors + lane_errors(needs, mac_jobs, flag == "true")
 
 
-def gate_command(env, when, jobs, mac_jobs):
-    errors = gate_errors(json.loads(env["NEEDS_JSON"]), when, jobs, mac_jobs)
+def gate_command(env, when, jobs, mac_jobs, allow_pr_reuse=False):
+    errors = gate_errors(json.loads(env["NEEDS_JSON"]), when, jobs, mac_jobs, allow_pr_reuse)
     for error in errors:
         print("::error::" + error)
     if errors:
@@ -241,13 +255,16 @@ class GitHubApi:
             with urllib.request.urlopen(request, timeout=20) as response:
                 return json.load(response)
         except (urllib.error.URLError, OSError, ValueError) as error:
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
             raise ApiError(f"{path}: {error}") from error
 
     def pull_request(self):
         return self.get(f"/repos/{self.config.repository}/pulls/{self.config.pull_number}")
 
-    def check_runs(self):
+    def check_runs(self, *, verify_count=False):
         runs = []
+        total = None
         for page in range(1, 11):
             payload = self.get(
                 f"/repos/{self.config.repository}/commits/{self.config.sha}/check-runs?filter=all&per_page=100&page={page}")
@@ -255,9 +272,134 @@ class GitHubApi:
             if not isinstance(batch, list):
                 raise ApiError("Malformed check-runs response")
             runs.extend(batch)
+            if verify_count and "total_count" in payload:
+                if total is None:
+                    total = payload["total_count"]
+                if type(total) is not int or total != payload["total_count"] or total < len(runs):
+                    raise ApiError("Inconsistent check-runs count")
             if len(batch) < 100:
+                if total is not None and total != len(runs):
+                    raise ApiError("Incomplete check-runs response")
                 return runs
         raise ApiError("Too many check runs to read")
+
+
+# ---------------------------------------------------------------- reuse
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], text=True, timeout=10, stderr=subprocess.PIPE).strip()
+
+
+def verified_run(checks, sha, prefix, has_package, max_age):
+    required = {prefix + name for name in (
+        "Classify validation scope", "iOS unit and smoke UI tests", "CI required validation",
+    )}
+    optional = {prefix + "Xcode Cloud result"}
+    (required if has_package else optional).add(prefix + "Swift package tests")
+
+    newest = {}
+    actions = []
+    for check in checks:
+        if (check.get("app") or {}).get("slug") != "github-actions" or check.get("head_sha") != sha:
+            continue
+        match = re.search(r"/actions/runs/([1-9][0-9]*)/job/[1-9][0-9]*$", check.get("details_url") or "")
+        if not match:
+            raise ApiError("Cannot identify the workflow run for a GitHub Actions check.")
+        run_id = match.group(1)
+        actions.append((run_id, check))
+        name = check["name"]
+        if name in required:
+            if type(check.get("id")) is not int or check["id"] <= 0:
+                raise ApiError("Missing or invalid check ID.")
+            key = (check["id"], parse_time(check.get("started_at")) or datetime.min.replace(tzinfo=timezone.utc))
+            if name not in newest or key > newest[name][0]:
+                newest[name] = (key, run_id, check)
+
+    if newest.keys() != required:
+        raise ApiError("Missing a required PR check. Check the caller job prefix and package configuration.")
+    run_ids = {entry[1] for entry in newest.values()}
+    suites = {(check.get("check_suite") or {}).get("id") for _, _, check in newest.values()}
+    if len(run_ids) != 1 or len(suites - {None}) > 1:
+        raise ApiError("The newest required checks do not share one workflow run and check suite.")
+    winner = run_ids.pop()
+    now = datetime.now(timezone.utc)
+    for _, _, check in newest.values():
+        completed = parse_time(check.get("completed_at"))
+        if not completed or not now - max_age <= completed <= now + FRESHNESS_SKEW:
+            raise ApiError("A required PR check has no recent completion time.")
+    for run_id, check in actions:
+        if run_id != winner:
+            continue
+        skipped = check["name"] in optional and check.get("conclusion") == "skipped"
+        if check.get("status") != "completed" or not (check.get("conclusion") == "success" or skipped):
+            raise ApiError(f"PR run {winner} has an unsuccessful, incomplete or unexpectedly skipped check.")
+    return winner
+
+
+def reuse_decision(env):
+    branch = env.get("DEFAULT_BRANCH")
+    if env.get("ALLOW_PR_REUSE") != "true":
+        return "", "PR reuse is disabled."
+    if env.get("GITHUB_EVENT_NAME") != "push" or env.get("GITHUB_RUN_ATTEMPT") != "1":
+        return "", "Only the first push attempt can reuse PR checks."
+    if not branch or env.get("GITHUB_REF") != f"refs/heads/{branch}":
+        return "", "The push does not target the default branch."
+    if env.get("CODE_CHANGED") != "true":
+        return "", "Code validation was not selected."
+    if env.get("HAS_PACKAGE_JOB") not in ("true", "false"):
+        return "", "Unknown package configuration."
+
+    head = env.get("GITHUB_SHA", "")
+    repo = env.get("GITHUB_REPOSITORY", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", head) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+        return "", "Invalid commit or repository."
+    parents = git("rev-list", "--parents", "-n", "1", "HEAD").split()
+    if len(parents) != 3 or parents[0] != head:
+        return "", "HEAD is not the expected two-parent merge."
+    pr_sha = parents[2]
+    if git("rev-parse", head + "^{tree}") != git("rev-parse", pr_sha + "^{tree}"):
+        return "", "The merge changed the PR tree."
+
+    api = GitHubApi(Config({**env, "HEAD_SHA": pr_sha}))
+    permission = "pull-requests: read"
+    try:
+        pulls = api.get(f"/repos/{repo}/commits/{pr_sha}/pulls")
+        if not isinstance(pulls, list) or len(pulls) != 1:
+            return "", "No unique PR associated with the second parent."
+        pull = pulls[0]
+        source = pull.get("head") or {}
+        if not (pull.get("merged_at") and pull.get("merge_commit_sha") == head and source.get("sha") == pr_sha
+                and (source.get("repo") or {}).get("full_name") == repo and (pull.get("base") or {}).get("ref") == branch):
+            return "", "The PR does not prove this same-repository merge."
+        permission = "checks: read"
+        checks = api.check_runs(verify_count=True)
+    except ApiError as error:
+        return "", f"GitHub read failed ({error}). Check caller permission `{permission}`."
+    hours = bounded_int(env.get("PR_REUSE_MAX_AGE_HOURS"), 168, 1, 720)
+    run_id = verified_run(checks, pr_sha, env.get("CALLER_JOB_PREFIX", "CI / "),
+                          env["HAS_PACKAGE_JOB"] == "true", timedelta(hours=hours))
+    return pr_sha, f"PR run {run_id} passed the Mac checks for the identical tree at `{pr_sha}`."
+
+
+def reuse_command(env):
+    try:
+        sha, reason = reuse_decision(env)
+    except ApiError as error:
+        sha, reason = "", str(error)
+    except Exception as error:  # Any unreadable Git or API evidence leaves Mac validation enabled.
+        sha, reason = "", f"Could not verify Git or PR evidence ({type(error).__name__})."
+    reuse = "true" if sha else "false"
+    with open(env["GITHUB_OUTPUT"], "a") as output:
+        output.write(f"pr_reuse={reuse}\npr_reuse_sha={sha}\n")
+    if env.get("GITHUB_STEP_SUMMARY"):
+        with open(env["GITHUB_STEP_SUMMARY"], "a") as summary:
+            summary.write(f"### PR validation reuse: {reuse}\n\n{reason}\n\n")
+    print(f"pr_reuse={reuse}: {reason}")
+    return 0
+
+
+# ---------------------------------------------------------------- wait
 
 
 def ended_too_soon(run, seconds):
@@ -380,7 +522,9 @@ def main(argv=None, env=None):
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("lane")
     commands.add_parser("wait")
+    commands.add_parser("reuse")
     gate = commands.add_parser("gate")
+    gate.add_argument("--allow-pr-reuse", action="store_true")
     gate.add_argument("--when", required=True, help="scope output that selects code validation")
     gate.add_argument("--job", action="append", default=[], help="job that must succeed when selected")
     gate.add_argument("--mac-job", action="append", default=[], help="Mac job the cloud lane replaces")
@@ -389,7 +533,9 @@ def main(argv=None, env=None):
         return lane_command(env)
     if args.command == "wait":
         return wait_command(env)
-    return gate_command(env, args.when, args.job, args.mac_job)
+    if args.command == "reuse":
+        return reuse_command(env)
+    return gate_command(env, args.when, args.job, args.mac_job, args.allow_pr_reuse)
 
 
 if __name__ == "__main__":

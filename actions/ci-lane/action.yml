@@ -2,8 +2,11 @@ name: Select or verify iOS validation
 description: Choose the Mac or cloud lane, wait for a cloud result, or enforce the final gate.
 inputs:
   command:
-    description: lane, wait or gate
+    description: lane, reuse, wait or gate
     required: true
+  allow_pr_reuse:
+    description: Require an explicit scope reuse decision and allow verified Mac skips in the gate
+    default: "false"
   when:
     description: Scope output that selects validation
     default: code
@@ -14,6 +17,12 @@ inputs:
     description: Comma-separated jobs replaced by a passing cloud check
     default: ""
 outputs:
+  pr_reuse:
+    description: Whether the merge can reuse PR validation
+    value: ${{ steps.run.outputs.pr_reuse }}
+  pr_reuse_sha:
+    description: PR head commit whose Mac checks were reused
+    value: ${{ steps.run.outputs.pr_reuse_sha }}
   lane:
     description: Selected lane
     value: ${{ steps.run.outputs.lane }}
@@ -26,6 +35,7 @@ runs:
     - id: run
       shell: bash
       env:
+        GATE_ALLOW_PR_REUSE: ${{ inputs.allow_pr_reuse }}
         COMMAND: ${{ inputs.command }}
         WHEN: ${{ inputs.when }}
         JOBS: ${{ inputs.jobs }}
@@ -42,12 +52,13 @@ runs:
           done < <(printf '%s\n' "$2" | tr ',' '\n')
         }
         case "$COMMAND" in
-          lane|wait) ;;
+          lane|reuse|wait) ;;
           gate)
+            if [[ "$GATE_ALLOW_PR_REUSE" == true ]]; then args+=(--allow-pr-reuse); fi
             args+=(--when "$WHEN")
             append_jobs --job "$JOBS"
             append_jobs --mac-job "$MAC_JOBS"
             ;;
-          *) echo "Expected lane, wait or gate" >&2; exit 64 ;;
+          *) echo "Expected lane, reuse, wait or gate" >&2; exit 64 ;;
         esac
         python3 "${{ github.action_path }}/../../scripts/ci_lane.py" "${args[@]}"

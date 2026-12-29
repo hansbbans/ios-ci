@@ -3,6 +3,14 @@ name: iOS CI
 on:
   workflow_call:
     inputs:
+      allow_pr_reuse:
+        description: Reuse matching PR Mac checks on merge. Disable if main runs extra tests.
+        type: boolean
+        default: true
+      caller_job_prefix:
+        description: Exact prefix of the caller's CI check names, including trailing space
+        type: string
+        default: "CI / "
       runner_label:
         type: string
         required: true
@@ -72,6 +80,8 @@ jobs:
     outputs:
       code: ${{ steps.scope.outputs.code }}
       lane: ${{ steps.lane.outputs.lane }}
+      pr_reuse: ${{ steps.reuse.outputs.pr_reuse }}
+      pr_reuse_sha: ${{ steps.reuse.outputs.pr_reuse_sha }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -118,6 +128,21 @@ jobs:
           IOS_CI_LANE: ${{ vars.IOS_CI_LANE }}
           XCODE_CLOUD_CHECKS: ${{ vars.XCODE_CLOUD_CHECKS }}
           SAME_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+      - name: Check for matching green PR validation
+        id: reuse
+        uses: hansbbans/ios-ci/actions/ci-lane@v1
+        with:
+          command: reuse
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_SHA: ${{ github.sha }}
+          GITHUB_REF: ${{ github.ref }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CODE_CHANGED: ${{ steps.scope.outputs.code }}
+          ALLOW_PR_REUSE: ${{ inputs.allow_pr_reuse }}
+          CALLER_JOB_PREFIX: ${{ inputs.caller_job_prefix }}
+          HAS_PACKAGE_JOB: ${{ inputs.package_path != '' }}
+          PR_REUSE_MAX_AGE_HOURS: ${{ vars.PR_REUSE_MAX_AGE_HOURS }}
 
   cloud:
     name: Xcode Cloud result
@@ -156,6 +181,7 @@ jobs:
       && inputs.package_path != ''
       && needs.scope.result == 'success'
       && needs.scope.outputs.code == 'true'
+      && needs.scope.outputs.pr_reuse != 'true'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       && (needs.scope.outputs.lane != 'cloud' || (needs.cloud.result == 'success' && needs.cloud.outputs.verdict == 'fallback'))
     runs-on: [self-hosted, macOS, ARM64, '${{ inputs.runner_label }}']
@@ -191,6 +217,7 @@ jobs:
       !cancelled()
       && needs.scope.result == 'success'
       && needs.scope.outputs.code == 'true'
+      && needs.scope.outputs.pr_reuse != 'true'
       && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
       && (needs.scope.outputs.lane != 'cloud' || (needs.cloud.result == 'success' && needs.cloud.outputs.verdict == 'fallback'))
     runs-on: [self-hosted, macOS, ARM64, '${{ inputs.runner_label }}']
@@ -354,6 +381,7 @@ jobs:
         uses: hansbbans/ios-ci/actions/ci-lane@v1
         with:
           command: gate
+          allow_pr_reuse: "true"
           when: code
           mac_jobs: ${{ inputs.package_path != '' && 'core,ios' || 'ios' }}
         env:
