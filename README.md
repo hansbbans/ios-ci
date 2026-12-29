@@ -95,4 +95,4 @@ Keep the package and project settings consistent with CI. Internal builds can re
 - Keep signing material, account identifiers, private names and endpoints in the caller. Use neutral examples here.
 - Use trusted runners and restrict releases to reviewed code on `main`. Never run untrusted pull request code with signing access.
 - Protect the `v1` ref. Both workflows load their shared actions from that ref. Review and test changes before moving it.
-- Run `actionlint` and the six test commands in [self-CI](.github/workflows/ci.yml) before publishing. These checks use local fixtures and require no Apple account.
+- Run `actionlint` and the test commands in [self-CI](.github/workflows/ci.yml) before publishing. These checks use local fixtures and require no Apple account.

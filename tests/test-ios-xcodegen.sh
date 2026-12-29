@@ -136,7 +136,7 @@ reject --clean maybe
 mkdir -p "$root/outside"
 touch "$root/outside/keep"
 ln -s "$root/outside" "$root/link"
-IOS_CI_CACHE_ROOT="$root/link/cache" reject --clean true
+IOS_CI_CACHE_ROOT="$root/link" reject --clean true
 IOS_CI_CACHE_ROOT="$root/link" reject
 mkdir "$root/linked"
 ln -s "$root/outside" "$root/linked/xcodegen"
@@ -147,5 +147,11 @@ mkdir "$cache"
 ln -s "$root/outside/keep" "$cache/xcodegen.cache"
 reject
 [[ -f "$root/outside/keep" && ! -e "$root/outside/cache" ]] || fail "modified symlink target"
+
+# Cache roots under system temp symlinks (such as /tmp on macOS) remain usable.
+tmp_cache="$(mktemp -d /tmp/example-app-xg-cache.XXXXXX)"
+trap 'rm -rf "$root" "$tmp_cache"' EXIT
+IOS_CI_CACHE_ROOT="$tmp_cache/cache" run
+[[ -f "$tmp_cache/cache/xcodegen/sample-27C47/xcodegen.cache" ]] || fail "rejected /tmp cache root"
 
 echo "ios_xcodegen test: PASS"

@@ -43,13 +43,19 @@ if [[ -z "$xcode_build" ]]; then
 fi
 [[ "$xcode_build" =~ $identifier ]] || usage_error "Invalid Xcode build identifier"
 
-reject_symlinks() {
+reject_symlink() {
   local path="$1"
-  while [[ -n "$path" ]]; do
-    if [[ -L "$path" ]]; then
-      echo "Refusing symlink: $path" >&2
-      exit 1
-    fi
+  if [[ -L "$path" ]]; then
+    echo "Refusing symlink: $path" >&2
+    exit 1
+  fi
+}
+
+reject_symlinks_under() {
+  local base="$1" path="$2"
+  reject_symlink "$base"
+  while [[ -n "$path" && "$path" != "$base" ]]; do
+    reject_symlink "$path"
     [[ "$path" == */* ]] || break
     path="${path%/*}"
   done
@@ -65,10 +71,10 @@ sha256() {
 
 preserve_mtime() {
   local file="$1" hash="$cache_dir/$2.sha256" stamp="$cache_dir/$2.stamp" digest
-  reject_symlinks "$file"
+  reject_symlinks_under "$project_base" "$file"
   [[ -f "$file" ]] || return 0
-  reject_symlinks "$hash"
-  reject_symlinks "$stamp"
+  reject_symlinks_under "$cache_root" "$hash"
+  reject_symlinks_under "$cache_root" "$stamp"
   digest="$(sha256 "$file")"
   if [[ -f "$hash" && -f "$stamp" && "$(< "$hash")" == "$digest" ]]; then
     touch -r "$stamp" "$file"
@@ -84,12 +90,17 @@ preserve_mtime() {
 cache_dir="$cache_root/xcodegen/$slug-$xcode_build"
 cd -- "$working_directory"
 project_path="${project_path:-$scheme.xcodeproj}"
-[[ "$project_path" == /* ]] || project_path="./$project_path"
+if [[ "$project_path" == /* ]]; then
+  project_base="$project_path"
+else
+  project_path="./$project_path"
+  project_base="."
+fi
 pbxproj="$project_path/project.pbxproj"
 workspace="$project_path/project.xcworkspace/contents.xcworkspacedata"
-reject_symlinks "$pbxproj"
-reject_symlinks "$workspace"
-reject_symlinks "$cache_dir"
+reject_symlinks_under "$project_base" "$pbxproj"
+reject_symlinks_under "$project_base" "$workspace"
+reject_symlinks_under "$cache_root" "$cache_dir"
 
 # Match decimal integers greater than one without octal parsing or overflow.
 if [[ "$clean" == true || "${GITHUB_RUN_ATTEMPT:-1}" =~ ^0*([2-9]|[1-9][0-9]+)$ ]]; then
@@ -111,7 +122,7 @@ import shlex, subprocess, sys
 paths = shlex.split(sys.argv[1]) or ["."]
 sys.exit(subprocess.call(["git", "diff", "--exit-code", "--", *paths]))
 PY
-  reject_symlinks "$pbxproj"
+  reject_symlinks_under "$project_base" "$pbxproj"
   if [[ -n "$before" && -f "$pbxproj" && "$(sha256 "$pbxproj")" == "$before" ]]; then
     touch -r "$ref" "$pbxproj"
   fi
@@ -122,7 +133,7 @@ mkdir -p "$cache_dir"
 if [[ "$clean" == true ]]; then
   xcodegen generate
 else
-  reject_symlinks "$cache_dir/xcodegen.cache"
+  reject_symlinks_under "$cache_root" "$cache_dir/xcodegen.cache"
   xcodegen generate --use-cache --cache-path "$cache_dir/xcodegen.cache"
 fi
 preserve_mtime "$pbxproj" pbxproj
