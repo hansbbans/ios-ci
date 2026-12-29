@@ -31,6 +31,8 @@ jobs:
 
 Use a unique simulator name and slug per app. The slug starts with a lowercase letter or digit and accepts lowercase letters, digits, dots, underscores and hyphens. The default device is iPhone 17. `project_path` defaults to `<scheme>.xcodeproj` inside `ios_workdir`. `package_path` is relative to the repository root. Omit it to skip package tests. Existing pins are respected. `package_force_resolved` can also require pins. Use shell quoting for `xcodegen_verify_paths` and `xcodebuild_extra_args`. Set `test_plan` to select an Xcode test plan.
 
+In `generate` mode, CI caches XcodeGen by simulator slug and Xcode build. It restores modification times for byte-identical project and workspace files, even after checkout removes an ignored project. This helps Xcode reuse incremental DerivedData builds. Reruns clear the XcodeGen cache and regenerate from scratch. In `verify` mode, CI always regenerates without the cache and restores the original project file timestamp only after a successful check with unchanged content.
+
 Require **CI / CI required validation** in branch protection. Documentation-only changes can skip Mac tests. Changes inside `App/`, `Sources/` or a nested `ios_workdir` always count as code. Fork pull requests never run these Mac jobs and need a trusted branch for code validation.
 
 ### Caller variables
@@ -93,4 +95,4 @@ Keep the package and project settings consistent with CI. Internal builds can re
 - Keep signing material, account identifiers, private names and endpoints in the caller. Use neutral examples here.
 - Use trusted runners and restrict releases to reviewed code on `main`. Never run untrusted pull request code with signing access.
 - Protect the `v1` ref. Both workflows load their shared actions from that ref. Review and test changes before moving it.
-- Run `actionlint` and the six test commands in [self-CI](.github/workflows/ci.yml) before publishing. These checks use local fixtures and require no Apple account.
+- Run `actionlint` and the test commands in [self-CI](.github/workflows/ci.yml) before publishing. These checks use local fixtures and require no Apple account.

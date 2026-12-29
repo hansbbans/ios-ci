@@ -211,21 +211,6 @@ jobs:
             none) ;;
             *) echo "Expected xcodegen_mode to be generate, verify or none" >&2; exit 1 ;;
           esac
-      - name: Generate or verify Xcode project
-        if: inputs.xcodegen_mode != 'none'
-        working-directory: ${{ inputs.ios_workdir }}
-        env:
-          VERIFY_PATHS: ${{ inputs.xcodegen_verify_paths }}
-        run: |
-          set -euo pipefail
-          xcodegen generate
-          if [[ "$XCODEGEN_MODE" == verify ]]; then
-            python3 - <<'PY'
-          import os, shlex, subprocess
-          paths = shlex.split(os.environ["VERIFY_PATHS"]) or ["."]
-          subprocess.run(["git", "diff", "--exit-code", "--", *paths], check=True)
-          PY
-          fi
       - name: Kill xcodebuild orphans from earlier runs
         uses: hansbbans/ios-ci/actions/kill-orphans@v1
       - name: Acquire the shared iOS runner lock
@@ -233,6 +218,16 @@ jobs:
         uses: hansbbans/ios-ci/actions/runner-lock@v1
         with:
           action: acquire
+      - name: Generate or verify Xcode project
+        if: inputs.xcodegen_mode != 'none'
+        uses: hansbbans/ios-ci/actions/xcodegen@v1
+        with:
+          mode: ${{ inputs.xcodegen_mode }}
+          slug: ${{ inputs.simulator_slug }}
+          working_directory: ${{ inputs.ios_workdir }}
+          project_path: ${{ inputs.project_path }}
+          scheme: ${{ inputs.scheme }}
+          verify_paths: ${{ inputs.xcodegen_verify_paths }}
       - name: Prepare persistent DerivedData cache
         id: cache
         uses: hansbbans/ios-ci/actions/derived-data-cache@v1
