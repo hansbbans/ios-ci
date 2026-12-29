@@ -33,6 +33,14 @@ Use a unique simulator name and slug per app. The slug starts with a lowercase l
 
 Require **CI / CI required validation** in branch protection. Documentation-only changes can skip Mac tests. Changes inside `App/`, `Sources/` or a nested `ios_workdir` always count as code. Fork pull requests never run these Mac jobs and need a trusted branch for code validation.
 
+### Reuse PR checks on merge
+
+By default, `allow_pr_reuse: true` lets the first push run on the default branch skip duplicate Mac jobs. **Set `allow_pr_reuse: false` if main runs extra tests** or uses different build settings. Set `caller_job_prefix` to the exact prefix GitHub adds to CI job names (default `"CI / "`, including the trailing space). Use the same value for `ci_caller_job_prefix` in the release workflow.
+
+For a code change, the scope job compares Git trees locally. The push must be a two-parent merge with the same tree as its second parent. GitHub must identify one merged PR from this repository with that head, target branch and merge commit. The newest scope, iOS, required validation and configured package checks must all have passed recently in the same GitHub Actions run. Every job in that run must pass except the cloud job and an unconfigured package job, which may be skipped. A cloud-only or documentation-only PR cannot supply Mac evidence.
+
+CI uses the existing `contents: read`, `pull-requests: read` and `checks: read` permissions. It needs no Actions API access. If the caller omits a read permission and GitHub denies a lookup, the scope summary identifies the permission to check and Mac tests run. Missing, ambiguous or stale evidence, changed trees, squash merges and reruns also keep Mac tests enabled. The required gate checks the scope decision and actual job results before accepting a skip.
+
 ### Caller variables
 
 Set [repository variables in the caller](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#configuration-variable-precedence). All are optional.
@@ -41,6 +49,7 @@ Set [repository variables in the caller](https://docs.github.com/en/actions/refe
 | --- | --- |
 | `CI_UTILITY_RUNNER` | Runner for scope and gate on trusted events. Defaults to `ubuntu-latest`. |
 | `IOS_CI_WAIT_RUNNER` | Runner for the cloud wait. Defaults to `ubuntu-latest`. |
+| `PR_REUSE_MAX_AGE_HOURS` | Maximum age of each required PR check in hours, 1–720. Defaults to 168 (seven days). |
 | `IOS_CI_LANE` | Set to `cloud` to try Xcode Cloud on the first same-repository pull request attempt. Defaults to local. |
 | `XCODE_CLOUD_CHECKS` | Exact required check names, one per line. An empty list selects the Mac. |
 | `XCODE_CLOUD_APP_SLUG` | GitHub app that reports the checks. Defaults to `xcode-cloud`. |
@@ -48,7 +57,7 @@ Set [repository variables in the caller](https://docs.github.com/en/actions/refe
 | `XCODE_CLOUD_WAIT_MINUTES` | 1–60, default 40. |
 | `XCODE_CLOUD_MIN_FAILURE_SECONDS` | 0–3600, default 90. Earlier failures trigger local tests. |
 
-A missing cloud verdict falls back to the Mac. A confirmed cloud failure blocks validation. Reruns and main pushes use the Mac.
+A missing cloud verdict falls back to the Mac. A confirmed cloud failure blocks validation.
 
 ## Release from main
 
@@ -86,7 +95,13 @@ jobs:
 
 Use `secrets: inherit` in place of the mapping only where GitHub supports it and all inherited secrets may be shared. Set the app target's Release provisioning profile specifier to `$(APP_PROFILE_NAME)`, or pass its setting name in `profile_specifier_env_var`. The workflow installs one app profile. Targets needing separate profiles require additional signing support.
 
-Keep the package and project settings consistent with CI. Internal builds can reuse successful smoke tests on the exact main commit. Set `force_full_tests: true` to run all tests. External builds require full-suite evidence or a fresh full run. For a different caller, set `ci_workflow_file` and `ci_caller_job_prefix` (default `"CI / "`, empty for unprefixed jobs). The release tags the uploaded commit and publishes a receipt only after Apple reports a valid build in the named group with at least one tester.
+Keep package and project settings consistent with CI. For a different caller, set `ci_workflow_file` and `ci_caller_job_prefix` (default `"CI / "`, empty for unprefixed jobs).
+
+TestFlight first looks for the required suite on the exact main commit. If the newest main push passed scope and required validation but skipped the Mac jobs, the release gate independently compares the merge and second-parent trees. It checks the same repository's PR runs for the configured workflow, verifies the exact jobs and test steps, then rechecks both run attempts. The receipt identifies the PR run that executed the tests. These lookups use the release workflow's existing Actions and contents access.
+
+A missing, pending or failed latest main run prevents PR reuse. A newer unsuccessful PR run blocks older PR evidence. Internal releases can reuse smoke tests. External releases always require a full suite. Missing proof or `force_full_tests: true` runs full release tests.
+
+The release tags the uploaded commit and publishes a receipt only after Apple reports a valid build in the named group with at least one tester.
 
 ## Public sharing
 

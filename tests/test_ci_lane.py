@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """Fixture tests for ci_lane.py. No network: the GitHub API and the clock are fakes."""
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
 import json
 from pathlib import Path
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 sys.dont_write_bytecode = True  # no __pycache__ beside the scripts
 
@@ -331,6 +336,157 @@ class WaitCommandTests(unittest.TestCase):
         self.assertEqual(self.run_command(error=RuntimeError("surprise"))[:2], (0, "verdict=fallback\n"))
 
 
+class ReuseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Real commit objects make the parent order and tree comparisons testable.
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.git_env = {
+            "GIT_DIR": folder.name, "GIT_AUTHOR_NAME": "Test", "GIT_COMMITTER_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test", "GIT_COMMITTER_EMAIL": "test",
+        }
+
+        def git(*args, data=""):
+            return subprocess.check_output(["git", *args], input=data, text=True,
+                                           env={**os.environ, **cls.git_env}).strip()
+
+        git("init", "--bare", "--quiet")
+        tree = git("mktree")
+        other = git("mktree", data=f"040000 tree {tree}\tdir\n")
+        base = git("commit-tree", other, "-m", "base")
+        cls.pr = git("commit-tree", tree, "-p", base, "-m", "change")
+        parents = ["-p", base, "-p", cls.pr]
+        cls.merge = git("commit-tree", tree, *parents, "-m", "merge")
+        cls.changed = git("commit-tree", other, *parents, "-m", "resolved")
+        git("update-ref", "HEAD", cls.merge)
+
+    def setUp(self):
+        self.pull = {
+            "merged_at": UPDATED, "merge_commit_sha": self.merge,
+            "head": {"sha": self.pr, "repo": {"full_name": "owner/repo"}}, "base": {"ref": "main"},
+        }
+        self.pulls = [self.pull]
+        self.checks = []
+        now = datetime.now(timezone.utc).isoformat()
+        for i, name in enumerate(("Classify validation scope", "Swift package tests", "iOS unit and smoke UI tests",
+                                  "CI required validation", "Xcode Cloud result"), 1):
+            run = check("CI / " + name, app="github-actions", id=i, started=now, completed=now,
+                        conclusion="skipped" if i == 5 else "success")
+            run.update(head_sha=self.pr, check_suite={"id": 99},
+                       details_url=f"https://github.com/owner/repo/actions/runs/11/job/{i}")
+            self.checks.append(run)
+
+    def decide(self, expected=False, *, responses=None, **overrides):
+        with tempfile.TemporaryDirectory() as folder:
+            output, summary = Path(folder, "out"), Path(folder, "summary")
+            values = env(GITHUB_OUTPUT=str(output), GITHUB_STEP_SUMMARY=str(summary),
+                         GITHUB_SHA=self.merge, GITHUB_EVENT_NAME="push", GITHUB_REF="refs/heads/main",
+                         DEFAULT_BRANCH="main", ALLOW_PR_REUSE="true", HAS_PACKAGE_JOB="true", CODE_CHANGED="true")
+            values.update(overrides)
+            if responses is None:
+                responses = [self.pulls, {"check_runs": self.checks}]
+            with patch.dict(os.environ, self.git_env), patch.object(ci_lane.GitHubApi, "get", side_effect=responses) as get:
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(ci_lane.main(["reuse"], values), 0)
+            self.assertEqual(output.read_text(), f"pr_reuse={str(expected).lower()}\npr_reuse_sha={self.pr if expected else ''}\n",
+                             summary.read_text())
+            self.assertTrue(summary.read_text().strip())
+            self.paths = [call.args[0] for call in get.call_args_list]
+            return summary.read_text()
+
+    def test_exact_merge_uses_only_commit_pulls_and_checks(self):
+        self.decide(True)
+        root = f"/repos/owner/repo/commits/{self.pr}"
+        self.assertEqual(self.paths, [root + "/pulls", root + "/check-runs?filter=all&per_page=100&page=1"])
+        for run in self.checks:
+            run["name"] = run["name"].replace("CI / ", "Build / ")
+            del run["check_suite"]
+        self.decide()
+        self.checks[1]["conclusion"] = "skipped"
+        self.decide(True, CALLER_JOB_PREFIX="Build / ", HAS_PACKAGE_JOB="false")
+        self.checks.pop(1)
+        self.decide(True, CALLER_JOB_PREFIX="Build / ", HAS_PACKAGE_JOB="false")
+        self.decide(CALLER_JOB_PREFIX="Build / ")
+
+    def test_only_first_default_branch_code_push_can_reuse(self):
+        for values in ({"ALLOW_PR_REUSE": "false"}, {"GITHUB_RUN_ATTEMPT": "2"}, {"GITHUB_EVENT_NAME": "pull_request"},
+                       {"DEFAULT_BRANCH": ""}, {"GITHUB_REF": "refs/heads/topic"}, {"CODE_CHANGED": "false"},
+                       {"HAS_PACKAGE_JOB": "maybe"}, {"GITHUB_SHA": self.pr}):
+            with self.subTest(values):
+                self.decide(**values)
+                self.assertEqual(self.paths, [])
+
+    def test_non_merge_and_changed_merge_tree_never_read_github(self):
+        for sha in (self.pr, self.changed):
+            with patch.dict(os.environ, self.git_env):
+                subprocess.run(["git", "update-ref", "HEAD", sha], check=True)
+                try:
+                    self.decide(GITHUB_SHA=sha)
+                    self.assertEqual(self.paths, [])
+                finally:
+                    subprocess.run(["git", "update-ref", "HEAD", self.merge], check=True)
+
+    def test_pr_must_be_unique_merged_and_from_this_repository(self):
+        for replacement in ({"merged_at": None}, {"merge_commit_sha": SHA}, {"base": {"ref": "other"}},
+                            {"head": {**self.pull["head"], "sha": SHA}},
+                            {"head": {"sha": self.pr, "repo": {"full_name": "fork/repo"}}}):
+            self.pulls = [{**self.pull, **replacement}]
+            self.decide()
+        self.pulls = [self.pull, self.pull]
+        self.decide()
+
+    def test_all_required_jobs_must_pass_on_one_head_run_and_suite(self):
+        for change in ({"status": "in_progress"}, {"conclusion": "skipped"}, {"app": None}, {"head_sha": SHA},
+                       {"details_url": "bad"}, {"details_url": "https://github.com/owner/repo/actions/runs/12/job/3"},
+                       {"check_suite": {"id": 100}}, {"completed_at": None},
+                       {"completed_at": (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()}):
+            with self.subTest(change), patch.dict(self.checks[2], change):
+                self.decide()
+        self.checks[1]["conclusion"] = self.checks[2]["conclusion"] = "skipped"
+        self.decide()  # docs only
+        self.checks[4]["conclusion"] = "success"
+        self.decide()  # cloud only
+
+    def test_all_jobs_in_the_winning_run_count_and_newest_required_check_wins(self):
+        extra = {**self.checks[0], "id": 10, "name": "Other"}
+        self.checks.append(extra)
+        for conclusion in ("failure", "cancelled", "skipped", None):
+            extra["conclusion"] = conclusion
+            self.decide()
+        extra["details_url"] = "https://github.com/owner/repo/actions/runs/12/job/10"
+        self.decide(True)
+        extra.update(name=self.checks[2]["name"], conclusion="failure")
+        self.decide()
+        extra.update(app={"slug": "other"})
+        self.decide(True)
+
+    def test_max_age_is_bounded_and_applies_to_every_winner(self):
+        self.checks[0]["completed_at"] = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+        self.decide(PR_REUSE_MAX_AGE_HOURS="1")
+        self.decide(True, PR_REUSE_MAX_AGE_HOURS="3")
+        self.checks[3]["completed_at"] = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
+        self.decide(PR_REUSE_MAX_AGE_HOURS="99999")
+        self.decide(True, PR_REUSE_MAX_AGE_HOURS="720")
+
+    def test_pagination_and_api_errors_fall_back(self):
+        page = {"check_runs": [check()] * 100}
+        self.decide(True, responses=[self.pulls, page, {"check_runs": self.checks}])
+        self.assertTrue(self.paths[-1].endswith("page=2"))
+        self.decide(responses=[self.pulls] + [page] * 10)
+        self.assertEqual(len(self.paths), 11)
+        self.decide(responses=[self.pulls, {"check_runs": self.checks, "total_count": 6}])
+        for error in (TimeoutError(), ValueError(), ci_lane.ApiError("HTTP 500"), {}, {"check_runs": None}):
+            self.decide(responses=[self.pulls, error])
+        for index, permission in enumerate(("pull-requests: read", "checks: read")):
+            with patch("urllib.request.urlopen", side_effect=HTTPError("", 403, "Forbidden", {}, io.BytesIO())):
+                with self.assertRaises(ci_lane.ApiError) as raised:
+                    ci_lane.GitHubApi(ci_lane.Config(env())).get("/test")
+            summary = self.decide(responses=[self.pulls] * index + [raised.exception])
+            self.assertIn(permission, summary)
+            self.assertIn("403", summary)
+
+
 class GateTests(unittest.TestCase):
     def needs(self, lane="local", code="true", cloud="skipped", verdict=None, core="success", ios="success", tooling="success", scope="success"):
         outputs = {} if verdict is None else {"verdict": verdict}
@@ -403,6 +559,29 @@ class GateTests(unittest.TestCase):
                 del needs[job]
                 self.assertNotEqual(ci_lane.gate_errors(needs, "code", ["tooling"], ["core", "ios"]), [])
         self.assertNotEqual(ci_lane.gate_errors({}, "code", ["tooling"], ["core", "ios"]), [])
+
+    def test_reuse_requires_explicit_gate_opt_in_and_consistent_results(self):
+        args = ["gate", "--when", "code", "--job", "tooling", "--mac-job", "core", "--mac-job", "ios"]
+
+        def gate(reuse=None, enabled=True, **kwargs):
+            needs = self.needs(**kwargs)
+            if reuse is not None:
+                needs["scope"]["outputs"]["pr_reuse"] = reuse
+            with redirect_stdout(io.StringIO()):
+                return ci_lane.main(args + (["--allow-pr-reuse"] if enabled else []), {"NEEDS_JSON": json.dumps(needs)})
+
+        skipped = {"core": "skipped", "ios": "skipped"}
+        self.assertEqual(gate("true", **skipped), 0)
+        self.assertEqual(gate("true", False, **skipped), 1)
+        self.assertEqual(gate("false"), 0)
+        self.assertEqual(gate("false", **skipped), 1)
+        self.assertEqual(gate("false", lane="cloud", cloud="success", verdict="pass", **skipped), 0)
+        self.assertEqual(gate(code="false", tooling="skipped", **skipped), 0)
+        for value in (None, "", "yes", True):
+            self.assertEqual(gate(value), 1)
+        for change in ({"core": "success"}, {"ios": "failure"}, {"tooling": "skipped"}, {"scope": "failure"},
+                       {"lane": "cloud"}, {"cloud": "success"}):
+            self.assertEqual(gate("true", **{**skipped, **change}), 1)
 
     def test_gate_command(self):
         arguments = ["gate", "--when", "code", "--job", "tooling", "--mac-job", "core", "--mac-job", "ios"]

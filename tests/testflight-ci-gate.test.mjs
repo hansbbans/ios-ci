@@ -185,3 +185,123 @@ test("the CLI supplies all four action outputs even when forced to run full test
 	assert.equal(readFileSync(output, "utf8"), "reuse_ci=false\nci_run_id=\nci_run_attempt=\nreason=Full release tests explicitly requested.\n");
 	assert.match(readFileSync(summary, "utf8"), /full release tests/);
 });
+
+const PR_SHA = "b".repeat(40);
+const TREE = "c".repeat(40);
+const PR_RUN = { ...RUN, id: 410, run_attempt: 2, head_sha: PR_SHA, head_branch: "topic", event: "pull_request" };
+
+function skippedMainJobs() {
+	const jobs = mainRunJobs();
+	for (const index of [2, 3]) jobs[index] = job(jobs[index].name, [], "skipped");
+	return jobs;
+}
+
+function prJobs() {
+	return mainRunJobs().map((entry) => ({
+		...entry, head_sha: PR_SHA, run_id: PR_RUN.id, run_attempt: PR_RUN.run_attempt,
+	}));
+}
+
+function evaluateMerge({
+	main = [RUN], mainJobs = skippedMainJobs(), pr = [PR_RUN], jobs = prJobs(), currentPr = PR_RUN,
+	currentMain = RUN, parents = [{ sha: "d".repeat(40) }, { sha: PR_SHA }], tree = TREE, prTree = TREE,
+	failAt, reads = [], env = {}, prCount = pr.length, ...options
+} = {}) {
+	const get = async (path) => {
+		reads.push(path);
+		if (failAt && path.includes(failAt)) throw new Error("HTTP 403");
+		const root = "/repos/" + REPOSITORY;
+		switch (path.slice(root.length)) {
+			case "/actions/workflows/ci.yml": return { id: RUN.workflow_id, path: RUN.path };
+			case "/actions/workflows/9/runs?head_sha=" + SHA + "&branch=main&per_page=100&page=1":
+				return { workflow_runs: main };
+			case "/actions/runs/500/attempts/1/jobs?&per_page=100&page=1": return { jobs: mainJobs };
+			case "/actions/runs/500": return currentMain;
+			case "/commits/" + SHA: return { sha: SHA, parents, commit: { tree: { sha: tree } } };
+			case "/commits/" + PR_SHA: return { sha: PR_SHA, commit: { tree: { sha: prTree } } };
+			case "/actions/workflows/9/runs?head_sha=" + PR_SHA + "&event=pull_request&per_page=100&page=1":
+				return { workflow_runs: pr, total_count: prCount };
+			case "/actions/runs/410/attempts/2/jobs?&per_page=100&page=1": return { jobs };
+			case "/actions/runs/410": return currentPr;
+			default: throw new Error("Unexpected read: " + path);
+		}
+	};
+	return evaluateCiEvidence({ repository: REPOSITORY, sha: SHA, allowSmokeCiReuse: true, get, env, ...options });
+}
+
+test("tree-identical PR smoke evidence returns the PR attempt and both commits", async () => {
+	const result = await evaluateMerge();
+	assert.equal(result.reuseCi, true, result.reason);
+	assert.equal(result.runId, PR_RUN.id);
+	assert.equal(result.runAttempt, PR_RUN.run_attempt);
+	assert.ok(result.reason.includes(SHA) && result.reason.includes(PR_SHA));
+	const jobs = prJobs();
+	jobs.splice(2, 1);
+	assert.equal((await evaluateMerge({ jobs, env: { CI_HAS_PACKAGE_JOB: "false" } })).reuseCi, true);
+	assert.equal((await evaluateMerge({ jobs })).reuseCi, false);
+});
+
+test("external releases still require the full suite on the PR", async () => {
+	const jobs = prJobs();
+	const options = { jobs, allowSmokeCiReuse: false };
+	assert.equal((await evaluateMerge(options)).reuseCi, false);
+	jobs[3].steps[0].name = "Run unit and full UI tests";
+	assert.equal((await evaluateMerge(options)).reuseCi, true);
+	assert.equal((await evaluateMerge({ ...options, forceFullTests: true })).reuseCi, false);
+});
+
+test("direct main proof takes priority and a missing or unsuccessful main never looks up the PR", async () => {
+	const reads = [];
+	assert.equal((await evaluateMerge({ mainJobs: mainRunJobs(), reads })).runId, RUN.id);
+	for (const main of [[], ...["failure", "cancelled", null].map((conclusion) => [
+		RUN, { ...RUN, id: 501, status: conclusion ? "completed" : "in_progress", conclusion },
+	])]) {
+		assert.equal((await evaluateMerge({ main, reads })).reuseCi, false);
+	}
+	assert.ok(!reads.some((path) => path.includes("/commits/")));
+});
+
+test("the skipped main run must prove scope and gate and have no unrelated gaps", async () => {
+	for (const change of [
+		(jobs) => { jobs[0].steps = []; },
+		(jobs) => { jobs[4].steps[0].conclusion = "skipped"; },
+		(jobs) => { jobs[4].run_attempt = 2; },
+		(jobs) => { jobs[2].conclusion = "failure"; },
+		(jobs) => { jobs[3].status = "queued"; },
+		(jobs) => { jobs[0].conclusion = "cancelled"; },
+		(jobs) => jobs.push(job("Other", [], "skipped")),
+		(jobs) => jobs.splice(3, 1),
+	]) {
+		const mainJobs = skippedMainJobs();
+		change(mainJobs);
+		const reads = [];
+		assert.equal((await evaluateMerge({ mainJobs, reads })).reuseCi, false);
+		assert.ok(!reads.some((path) => path.includes("/commits/")));
+	}
+});
+
+test("a non-merge, malformed identity, mismatched tree or unreadable evidence falls back", async () => {
+	for (const options of [
+		{ parents: [{ sha: PR_SHA }] }, { parents: [{}, { sha: "bad" }] },
+		{ prTree: SHA }, { tree: "bad", prTree: "bad" },
+		...["/commits/" + SHA, "/commits/" + PR_SHA, "event=pull_request", "/runs/410/attempts", "/runs/410"]
+			.map((failAt) => ({ failAt })),
+	]) assert.equal((await evaluateMerge(options)).reuseCi, false);
+});
+
+test("PR proof must be from the trusted workflow, same repository and current attempts", async () => {
+	for (const change of [
+		{ head_repository: { full_name: "fork/example-app" } }, { repository: null }, { head_sha: SHA },
+		{ workflow_id: 10 }, { path: ".github/workflows/other.yml" }, { event: "push" },
+	]) assert.equal((await evaluateMerge({ pr: [{ ...PR_RUN, ...change }] })).reuseCi, false);
+	for (const options of [
+		{ pr: [] }, { prCount: 2 }, { excludeRunId: PR_RUN.id },
+		{ pr: [PR_RUN, { ...PR_RUN, id: 411, conclusion: "failure" }] },
+		{ currentPr: { ...PR_RUN, id: 411 } }, { currentPr: { ...PR_RUN, run_attempt: 3 } }, { currentMain: { ...RUN, status: "in_progress" } },
+	]) assert.equal((await evaluateMerge(options)).reuseCi, false);
+	for (const index of [0, 2, 3, 4]) {
+		const jobs = prJobs();
+		jobs[index].steps[0].conclusion = "skipped";
+		assert.equal((await evaluateMerge({ jobs })).reuseCi, false);
+	}
+});
