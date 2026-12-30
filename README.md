@@ -9,9 +9,13 @@ Save this as `.github/workflows/ci.yml` in the app repository. Keep the job name
 ```yaml
 name: CI
 on:
-  pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: example-app-ci-${{ github.ref }}
+  cancel-in-progress: false
 permissions:
   contents: read
   checks: read
