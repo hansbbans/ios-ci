@@ -8,9 +8,9 @@ Save this as `.github/workflows/ci.yml` in the app repository. Keep the job name
 
 ```yaml
 name: CI
+# Release-gated CI: manual workflow_dispatch only; release-testflight.yml
+# automatically runs clean pre-release tests on main when no prior CI pass exists.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:
