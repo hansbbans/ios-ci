@@ -240,6 +240,48 @@ IOS_RUNNER_LOCK_DIR="$LOCK" IOS_RUNNER_LOCK_POLL_SECONDS=1 bash "$SCRIPT" acquir
 IOS_RUNNER_LOCK_DIR="$LOCK" IOS_RUNNER_LOCK_POLL_SECONDS=1 bash "$SCRIPT" release
 [[ ! -d "$LOCK" ]] || fail_test "the default local owner could not release its own lock"
 
+# Explicit ticket-order lets a later queued waiter jump ahead of an earlier waiter.
+run_lock first acquire
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "hansbbans/alpha#1-1:build" acquire > "$TEST_ROOT/prio-alpha.log" 2>&1 &
+p_alpha=$!
+wait_for_log "$TEST_ROOT/prio-alpha.log" "Waiting for the iOS runner lock held by first"
+sleep 0.2
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "hansbbans/beta#2-1:build" acquire > "$TEST_ROOT/prio-beta.log" 2>&1 &
+p_beta=$!
+wait_for_log "$TEST_ROOT/prio-beta.log" "Queued at position 2 behind hansbbans/alpha#1-1:build"
+beta_ticket="$(grep -l "hansbbans/beta#2-1:build" "${LOCK}.queue"/*.ticket | head -n 1)"
+[[ -n "$beta_ticket" ]] || fail_test "could not locate beta ticket"
+printf '%s\n' "$(basename "$beta_ticket")" > "${LOCK}.queue/ticket-order"
+wait_for_log "$TEST_ROOT/prio-alpha.log" "Queued at position 2 behind hansbbans/beta#2-1:build"
+run_lock first release
+wait "$p_beta" || fail_test "beta failed to acquire first after ticket-order promotion"
+assert_owner "hansbbans/beta#2-1:build"
+rm -f "${LOCK}.queue/ticket-order"
+run_lock "hansbbans/beta#2-1:build" release
+wait "$p_alpha" || fail_test "alpha failed to acquire after beta"
+assert_owner "hansbbans/alpha#1-1:build"
+run_lock "hansbbans/alpha#1-1:build" release
+
+# repo-order prioritizes queued jobs by repository across projects.
+mkdir -p "${LOCK}.queue"
+printf '%s\n%s\n' "hansbbans/todomd" "hansbbans/swole" > "${LOCK}.queue/repo-order"
+run_lock first acquire
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "hansbbans/swole#10-1:build" acquire > "$TEST_ROOT/repo-swole.log" 2>&1 &
+r_swole=$!
+wait_for_log "$TEST_ROOT/repo-swole.log" "Waiting for the iOS runner lock held by first"
+sleep 0.2
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "hansbbans/todomd#11-1:build" acquire > "$TEST_ROOT/repo-todomd.log" 2>&1 &
+r_todomd=$!
+wait_for_log "$TEST_ROOT/repo-swole.log" "Queued at position 2 behind hansbbans/todomd#11-1:build"
+run_lock first release
+wait "$r_todomd" || fail_test "todomd failed to acquire before swole under repo-order"
+assert_owner "hansbbans/todomd#11-1:build"
+run_lock "hansbbans/todomd#11-1:build" release
+wait "$r_swole" || fail_test "swole failed to acquire after todomd"
+assert_owner "hansbbans/swole#10-1:build"
+run_lock "hansbbans/swole#10-1:build" release
+rm -f "${LOCK}.queue/repo-order"
+
 if run_lock third frobnicate 2>/dev/null; then
   fail_test "unknown action was accepted"
 fi

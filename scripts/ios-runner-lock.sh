@@ -145,9 +145,68 @@ enqueue_ticket() {
   fi
 }
 
-# Check FIFO position among live tickets. Outputs "<pos>\t<head_owner>" and
-# returns 0 when this waiter is at the head of the queue (or if queueing is
-# unavailable), and returns 1 when another live waiter is ahead of us.
+# Extract lowercase repo/project match keys from an owner string:
+# - "hansbbans/todomd#123-1:job" -> full="hansbbans/todomd", short="todomd"
+# - "local:todomd#42"            -> full="todomd", short="todomd"
+# - "other"                      -> full="other", short="other"
+owner_repo_keys() {
+  local raw="$1" head short
+  head="${raw%%#*}"
+  if [[ "$head" == local:* ]]; then
+    head="${head#local:}"
+  fi
+  head="$(printf '%s' "$head" | tr '[:upper:]' '[:lower:]')"
+  short="${head##*/}"
+  printf '%s\t%s\n' "$head" "$short"
+}
+
+# Compute sort rank for a ticket based on optional <queue_dir>/ticket-order
+# and <queue_dir>/repo-order files. Outputs "<tier>\t<rank>\t<basename>".
+# Tier 0: explicit ticket-order; Tier 1: repo-order; Tier 2: FIFO filename.
+ticket_sort_key() {
+  local entry="$1" t_owner="$2" base ticket_order_file repo_order_file idx line norm keys full_key short_key
+  base="$(basename "$entry")"
+  ticket_order_file="$queue_dir/ticket-order"
+  repo_order_file="$queue_dir/repo-order"
+
+  if [[ -f "$ticket_order_file" ]]; then
+    idx=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      line="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+      [[ -n "$line" ]] || continue
+      if [[ "$line" == "$base" ]]; then
+        printf '0\t%08d\t%s\n' "$idx" "$base"
+        return 0
+      fi
+      idx=$(( idx + 1 ))
+    done < "$ticket_order_file"
+  fi
+
+  if [[ -f "$repo_order_file" && -n "$t_owner" ]]; then
+    keys="$(owner_repo_keys "$t_owner")"
+    IFS=$'\t' read -r full_key short_key <<< "$keys"
+    idx=0
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      line="${line%%#*}"
+      norm="$(printf '%s' "$line" | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | tr '[:upper:]' '[:lower:]')"
+      [[ -n "$norm" ]] || continue
+      if [[ "$norm" == "$full_key" || "$norm" == "$short_key" ]]; then
+        printf '1\t%08d\t%s\n' "$idx" "$base"
+        return 0
+      fi
+      idx=$(( idx + 1 ))
+    done < "$repo_order_file"
+  fi
+
+  printf '2\t00000000\t%s\n' "$base"
+}
+
+# Check queue position among live tickets (honoring optional ticket-order and
+# repo-order files, falling back to FIFO filename order). Outputs
+# "<pos>\t<head_owner>" and returns 0 when this waiter is at the head of the
+# queue (or if queueing is unavailable), and returns 1 when another live waiter
+# is ahead of us.
 queue_status() {
   if [[ -z "$ticket_file" ]]; then
     printf '1\t%s\n' "$owner"
@@ -157,14 +216,14 @@ queue_status() {
     printf '0\t\n'
     return 1
   fi
-  local pos=0 head_owner="" entry t_owner t_parent t_job t_age has_live_pid
+  local pos=0 head_owner="" entry t_owner t_parent t_job t_age has_live_pid sort_key
+  local sorted_entries=""
   while IFS= read -r entry; do
     [[ -n "$entry" && -f "$entry" ]] || continue
     if [[ "$entry" == "$ticket_file" ]]; then
-      pos=$(( pos + 1 ))
-      [[ -n "$head_owner" ]] || head_owner="$owner"
-      printf '%d\t%s\n' "$pos" "$head_owner"
-      (( pos == 1 )) && return 0 || return 1
+      sort_key="$(ticket_sort_key "$entry" "$owner")"
+      sorted_entries="${sorted_entries}${sort_key}"$'\t'"${entry}"$'\t'"${owner}"$'\n'
+      continue
     fi
     t_owner="$(sed -n '1p' "$entry" 2>/dev/null || true)"
     t_parent="$(sed -n '2p' "$entry" 2>/dev/null || true)"
@@ -194,9 +253,21 @@ queue_status() {
       rm -f "$entry" 2>/dev/null || true
       continue
     fi
-    pos=$(( pos + 1 ))
-    [[ -n "$head_owner" ]] || head_owner="$t_owner"
+    sort_key="$(ticket_sort_key "$entry" "$t_owner")"
+    sorted_entries="${sorted_entries}${sort_key}"$'\t'"${entry}"$'\t'"${t_owner}"$'\n'
   done < <(LC_ALL=C find "$queue_dir" -maxdepth 1 -type f -name '*.ticket' 2>/dev/null | LC_ALL=C sort)
+
+  local _tier _rank _base s_entry s_owner
+  while IFS=$'\t' read -r _tier _rank _base s_entry s_owner; do
+    [[ -n "$s_entry" ]] || continue
+    pos=$(( pos + 1 ))
+    [[ -n "$head_owner" ]] || head_owner="$s_owner"
+    if [[ "$s_entry" == "$ticket_file" ]]; then
+      printf '%d\t%s\n' "$pos" "$head_owner"
+      (( pos == 1 )) && return 0 || return 1
+    fi
+  done < <(printf '%s' "$sorted_entries" | LC_ALL=C sort -t $'\t' -k1,1n -k2,2n -k3,3)
+
   printf '1\t%s\n' "$owner"
   return 0
 }
