@@ -240,6 +240,48 @@ IOS_RUNNER_LOCK_DIR="$LOCK" IOS_RUNNER_LOCK_POLL_SECONDS=1 bash "$SCRIPT" acquir
 IOS_RUNNER_LOCK_DIR="$LOCK" IOS_RUNNER_LOCK_POLL_SECONDS=1 bash "$SCRIPT" release
 [[ ! -d "$LOCK" ]] || fail_test "the default local owner could not release its own lock"
 
+# Explicit ticket-order lets a later queued waiter jump ahead of an earlier waiter.
+run_lock first acquire
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "example-org/alpha#1-1:build" acquire > "$TEST_ROOT/prio-alpha.log" 2>&1 &
+p_alpha=$!
+wait_for_log "$TEST_ROOT/prio-alpha.log" "Waiting for the iOS runner lock held by first"
+sleep 0.2
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "example-org/beta#2-1:build" acquire > "$TEST_ROOT/prio-beta.log" 2>&1 &
+p_beta=$!
+wait_for_log "$TEST_ROOT/prio-beta.log" "Queued at position 2 behind example-org/alpha#1-1:build"
+beta_ticket="$(grep -l "example-org/beta#2-1:build" "${LOCK}.queue"/*.ticket | head -n 1)"
+[[ -n "$beta_ticket" ]] || fail_test "could not locate beta ticket"
+printf '%s\n' "$(basename "$beta_ticket")" > "${LOCK}.queue/ticket-order"
+wait_for_log "$TEST_ROOT/prio-alpha.log" "Queued at position 2 behind example-org/beta#2-1:build"
+run_lock first release
+wait "$p_beta" || fail_test "beta failed to acquire first after ticket-order promotion"
+assert_owner "example-org/beta#2-1:build"
+rm -f "${LOCK}.queue/ticket-order"
+run_lock "example-org/beta#2-1:build" release
+wait "$p_alpha" || fail_test "alpha failed to acquire after beta"
+assert_owner "example-org/alpha#1-1:build"
+run_lock "example-org/alpha#1-1:build" release
+
+# repo-order prioritizes queued jobs by repository across projects.
+mkdir -p "${LOCK}.queue"
+printf '%s\n%s\n' "example-org/priority-app" "example-org/secondary-app" > "${LOCK}.queue/repo-order"
+run_lock first acquire
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "example-org/secondary-app#10-1:build" acquire > "$TEST_ROOT/repo-secondary.log" 2>&1 &
+r_secondary=$!
+wait_for_log "$TEST_ROOT/repo-secondary.log" "Waiting for the iOS runner lock held by first"
+sleep 0.2
+IOS_RUNNER_LOCK_WAIT_SECONDS=30 IOS_RUNNER_LOCK_POLL_SECONDS=1 run_lock "example-org/priority-app#11-1:build" acquire > "$TEST_ROOT/repo-priority.log" 2>&1 &
+r_priority=$!
+wait_for_log "$TEST_ROOT/repo-secondary.log" "Queued at position 2 behind example-org/priority-app#11-1:build"
+run_lock first release
+wait "$r_priority" || fail_test "priority-app failed to acquire before secondary-app under repo-order"
+assert_owner "example-org/priority-app#11-1:build"
+run_lock "example-org/priority-app#11-1:build" release
+wait "$r_secondary" || fail_test "secondary-app failed to acquire after priority-app"
+assert_owner "example-org/secondary-app#10-1:build"
+run_lock "example-org/secondary-app#10-1:build" release
+rm -f "${LOCK}.queue/repo-order"
+
 if run_lock third frobnicate 2>/dev/null; then
   fail_test "unknown action was accepted"
 fi
