@@ -92,6 +92,27 @@ if RUNNER_TEMP=/tmp GITHUB_RUN_ID=222 ORPHAN_PROCESS_LIST="$PROCESS_LIST" bash "
   fail_test "a RUNNER_TEMP outside a _work directory was accepted"
 fi
 
+wait_for_child() {
+  local child_pid=""
+  for _ in $(seq 1 40); do
+    child_pid="$(pgrep -P "$1" | head -1 || true)"
+    if [[ "$child_pid" =~ ^[0-9]+$ ]]; then
+      printf '%s\n' "$child_pid"
+      return 0
+    fi
+    sleep 0.1
+  done
+  return 1
+}
+
+wait_for_exit() {
+  for _ in $(seq 1 40); do
+    kill -0 "$1" 2>/dev/null || return 0
+    sleep 0.25
+  done
+  return 1
+}
+
 # The real kill path: a process whose command line names the work directory
 # and "xcodebuild" is terminated; the current run's process survives until
 # the job-end pass.
@@ -104,18 +125,9 @@ current_pid=$!
 DUMMY_PIDS=("$orphan_pid" "$current_pid")
 # Drop the jobs from job control so bash does not report their termination.
 disown -a
-sleep 1
-orphan_child_pid="$(pgrep -P "$orphan_pid" | head -1 || true)"
+orphan_child_pid="$(wait_for_child "$orphan_pid" || true)"
 [[ "$orphan_child_pid" =~ ^[0-9]+$ ]] || fail_test "the dummy orphan has no child to inherit"
 DUMMY_PIDS+=("$orphan_child_pid")
-
-wait_for_exit() {
-  for _ in $(seq 1 40); do
-    kill -0 "$1" 2>/dev/null || return 0
-    sleep 0.25
-  done
-  return 1
-}
 
 output="$(RUNNER_TEMP="$work_root/_temp" GITHUB_RUN_ID=999 GITHUB_RUN_ATTEMPT=1 ORPHAN_KILL_GRACE_SECONDS=1 bash "$SCRIPT")"
 grep -q "(pid $orphan_pid)" <<<"$output" || fail_test "the dummy orphan was not reported: $output"
