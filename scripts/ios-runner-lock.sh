@@ -146,9 +146,9 @@ enqueue_ticket() {
 }
 
 # Extract lowercase repo/project match keys from an owner string:
-# - "hansbbans/todomd#123-1:job" -> full="hansbbans/todomd", short="todomd"
-# - "local:todomd#42"            -> full="todomd", short="todomd"
-# - "other"                      -> full="other", short="other"
+# - "example-org/example-app#123-1:job" -> full="example-org/example-app", short="example-app"
+# - "local:example-app#42"              -> full="example-app", short="example-app"
+# - "other"                             -> full="other", short="other"
 owner_repo_keys() {
   local raw="$1" head short
   head="${raw%%#*}"
